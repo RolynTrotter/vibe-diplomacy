@@ -186,7 +186,9 @@ async function seat(tok) {
   <h2>${s.phase_type === "A" ? (s.adjust > 0 ? `Builds: up to ${s.adjust}` : `Disbands: ${-s.adjust}`) : "Orders"}</h2>
   <div class="card" id="orders">${units.map(([loc, u]) => {
     const def = picked[loc] || (s.phase_type === "M" ? u.orders.find(o => o.endsWith(" H")) : "");
-    const groups = GROUPS.map(([k, label]) => [label, u.orders.filter(o => o.split(" ")[2] === k)]).filter(g => g[1].length);
+    const cross = new Set(u.cross || []);   // an army carried by another power's fleet: listed last
+    const groups = [...GROUPS.map(([k, label]) => [label, u.orders.filter(o => o.split(" ")[2] === k && !cross.has(o))]),
+      ["Cross-power convoys", [...cross]]].filter(g => g[1].length);
     return `<div class="unit"><b>${esc(s.phase_type === "A" ? (s.names[loc] || loc) : u.unit)}</b>
       <select data-loc="${esc(loc)}" aria-label="${esc(u.unit)}">${s.phase_type === "M" ? "" : `<option value="">—</option>`}
       ${groups.map(([label, os]) => `<optgroup label="${label}">${os.map(o =>

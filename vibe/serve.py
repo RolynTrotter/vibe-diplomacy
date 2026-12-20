@@ -39,7 +39,7 @@ from vibe import board as boardmod
 from vibe import mapviz, relay
 from diplomacy import Game
 
-from vibe.game import MAPS, ROOT, LateOrders, Match, MatchError, legal_orders
+from vibe.game import MAPS, ROOT, LateOrders, Match, MatchError, cross_power_convoys, legal_orders
 
 DEADLINES = (3600, 86400)
 MAX_MODEL_MATCHES = 3           # live hosted matches with Claude seats: a quota guard
@@ -138,7 +138,8 @@ def seat_state(match: Match, power: str) -> dict:
                   for u in (game.powers[power].retreats or {})}
     for loc, orders in legal_orders(game, power).items():
         options[loc] = {"unit": units.get(loc) or retreating.get(loc) or loc,
-                        "orders": orders}
+                        "orders": orders,
+                        "cross": sorted(cross_power_convoys(game, orders))}
     pending = match.path / "pending" / f"{power}.json"
     submitted = None
     if pending.exists():

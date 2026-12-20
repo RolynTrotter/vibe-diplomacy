@@ -13,7 +13,7 @@ import time
 
 from vibe import board as boardmod
 from vibe import mapviz
-from vibe.game import MAPS, POWERS, ROOT, LateOrders, Match, MatchError
+from vibe.game import MAPS, POWERS, ROOT, LateOrders, Match, MatchError, check_orders
 
 DIP = ROOT / "dip"
 
@@ -178,8 +178,10 @@ def cmd_submit(args) -> int:
     # resolved, they were written against a board that no longer exists.
     written_for = match.seen(power) or phase
     match.seen(power, phase)
+    checked = check_orders(game, power, orders)
+    warned = boardmod.warnings(game, power, checked.accepted) if checked.ok else []
     try:
-        checked = match.submit(power, orders, phase=written_for)
+        checked = match.submit(power, orders, phase=written_for, warned=warned)
     except LateOrders as exc:
         print(f"Not submitted: {exc}. Run `board` to see {phase}, then submit again.")
         return 1
@@ -190,6 +192,9 @@ def cmd_submit(args) -> int:
         return 1
     shown = "\n".join(f"  {o}" for o in checked.accepted) or "  (none — everything holds)"
     print(f"Submitted for {phase}:\n{shown}")
+    if warned:
+        print("\nThese are legal and will be played as written, but check them:")
+        print("\n".join(f"  - {w}" for w in warned))
     print("\nYou can submit again to replace these until the phase resolves. "
           "When you are done, run `wait`.")
     return 0
@@ -210,8 +215,13 @@ def cmd_wait(args) -> int:
         print(f"You have not submitted orders for {start} yet; the phase is waiting "
               "on you. Run `submit` first (with no orders, everything holds).")
         return 1
-    if not match.ended():
-        match.set_ready(power, phase=start)
+    if not match.ended() and (warned := match.confirm(power, start)):
+        # `submit` and `wait` are often run together, which would commit the
+        # orders before their warnings were read. Stop here once.
+        print(f"Not waiting yet: check your {start} orders first.")
+        print("\n".join(f"  - {w}" for w in warned))
+        print("Submit again to change them, or run `wait` again to play them as they are.")
+        return 0
     deadline = time.monotonic() + args.timeout
     while time.monotonic() < deadline:
         match.advance()

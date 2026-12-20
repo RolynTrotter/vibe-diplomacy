@@ -11,7 +11,7 @@ import re
 
 from diplomacy import Game
 
-from vibe.game import ALL, POWERS, Match
+from vibe.game import ALL, POWERS, Match, alone, cross_power_convoys, own_convoys
 
 SYNTAX = (
     "Order forms: move `A <from> - <to>` · hold `A <at> H` · support a move "
@@ -159,6 +159,11 @@ SEASON = {
 }
 
 
+BY_CONVOY = " (convoy)"
+BY_OTHERS = " (convoy, not by its own fleets)"
+FAR = {"S": "if convoyed by a fleet not its own, ", "C": "with another power's fleet too, "}
+
+
 def _season(game: Game) -> str:
     phase = game.get_current_phase()
     if game.phase_type == "M":
@@ -172,13 +177,18 @@ def _reach(game: Game, power: str) -> str:
     """For each centre in play: who owns it, what is on it, and who can move in.
 
     Taken from the engine's own list of legal moves for every unit on the
-    board, so it is exactly what can happen this turn (convoys included).
+    board, so it is exactly what can happen this turn. An army that could only
+    come by convoy is marked; if the convoy would take another power's fleet,
+    it is marked as that too, and a centre you could only reach that way is
+    named in one line at the end.
     """
     if game.phase_type != "M":
         return ""
     possible = game.get_all_possible_orders()
     unit_at = {_base(u.split()[1]): (p, u) for p, pw in game.powers.items() for u in pw.units}
-    can: dict[str, list[tuple[str, str]]] = {}
+    # dest -> (power, unit) -> "" (moves there itself) or how it is convoyed
+    can: dict[str, dict[tuple[str, str], str]] = {}
+    solo: dict[str, set[str]] = {}
     for loc, opts in possible.items():
         who = unit_at.get(_base(loc))
         if not who:
@@ -186,9 +196,13 @@ def _reach(game: Game, power: str) -> str:
         for o in opts:
             parts = o.split()
             if len(parts) >= 4 and parts[2] == "-" and " S " not in o and " C " not in o:
-                dest = _base(parts[3])
-                if who not in can.setdefault(dest, []):
-                    can[dest].append(who)
+                ways = can.setdefault(_base(parts[3]), {})
+                if not o.endswith(" VIA"):
+                    ways[who] = ""
+                elif who not in ways:
+                    if who[0] not in solo:
+                        solo[who[0]] = own_convoys(game, who[0])
+                    ways[who] = BY_CONVOY if o in solo[who[0]] else BY_OTHERS
     owners = {c: p for p, pw in game.powers.items() for c in pw.centers}
 
     def line(c: str) -> str:
@@ -197,8 +211,9 @@ def _reach(game: Game, power: str) -> str:
         on = unit_at.get(c)
         there = (f"your {on[1]} on it" if on and on[0] == power else
                  f"{on[0]} {on[1]} on it" if on else "empty")
-        mine = [u for p, u in can.get(c, []) if p == power]
-        others = [f"{p} {u}" for p, u in can.get(c, []) if p != power]
+        ways = can.get(c, {})
+        mine = [u + how for (p, u), how in ways.items() if p == power]
+        others = [f"{p} {u}{how}" for (p, u), how in ways.items() if p != power]
         parts = [f"- {c} ({whose}, {there})"]
         if mine:
             parts.append(f"your {', '.join(mine)} can move in")
@@ -206,11 +221,15 @@ def _reach(game: Game, power: str) -> str:
         return " — ".join(parts)
 
     mine = sorted(c for c in game.map.scs if owners.get(c) == power)
-    near = sorted(c for c in game.map.scs if owners.get(c) != power
-                  and any(p == power for p, _ in can.get(c, [])))
+    hows = {c: [how for (p, _), how in can.get(c, {}).items() if p == power]
+            for c in game.map.scs if owners.get(c) != power}
+    near = sorted(c for c, h in hows.items() if any(x != BY_OTHERS for x in h))
+    far = sorted(c for c, h in hows.items() if h and c not in near)
     out = []
     if near:
         out += ["Centres your units can move into:"] + [line(c) for c in near]
+    if far:
+        out.append(f"Only by a convoy that needs another power's fleet: {', '.join(far)}")
     out += ["Your centres:"] + [line(c) for c in mine]
     return "\n".join(out)
 
@@ -222,9 +241,18 @@ def _orders_section(game: Game, power: str) -> str:
     from here into its answer; anything that is not itself an order (arrows,
     lists, annotations outside a # comment) comes back as an illegal order.
     """
-    possible = game.get_all_possible_orders()
+    # A support that names a coast (S F MAO - SPA/SC) is void if the fleet uses
+    # the other one. The engine always offers it without the coast too, which
+    # counts either way, so only that form is shown.
+    possible = {loc: [o for o in opts if " S " not in o or " - " not in o or _no_coast(
+                    o.rsplit(" - ", 1)[1]) == o.rsplit(" - ", 1)[1]]
+                for loc, opts in game.get_all_possible_orders().items()}
     locs = game.get_orderable_locations(power)
     if not locs:
+        due = len(game.powers[power].centers) - len(game.powers[power].units)
+        if game.phase_type == "A" and due > 0:
+            return (f"You have {due} more centre{'s' * (due > 1)} than units, but cannot build: "
+                    "no home centre is both yours and empty. Just wait.")
         return "You have nothing to order this phase — just wait."
     occupied = _units_by_prov(game)
     owners = {c: p for p, pw in game.powers.items() for c in pw.centers}
@@ -251,20 +279,40 @@ def _orders_section(game: Game, power: str) -> str:
         backing: dict[str, list[str]] = {}
         for loc in locs:
             for o in possible.get(loc) or []:
-                if " S " in o and " - " in o:
-                    backing.setdefault(_no_coast(o.split(" S ", 1)[1]), []).append(o)
+                if " S " in o:
+                    to = o.split(" S ", 1)[1]
+                    backing.setdefault(_no_coast(to if " - " in to else f"{to} H"), []).append(o)
+        solo = (own_convoys(game, power)
+                if any(o.endswith(" VIA") for loc in locs for o in possible.get(loc) or [])
+                else set())
+        shown = {_no_coast(o) for loc in locs for o in possible.get(loc) or []
+                 if " S " not in o and " C " not in o
+                 and (not o.endswith(" VIA") or o in solo)}
+        listed = {b for to, bs in backing.items() if to in shown for b in bs}
         for loc in locs:
             opts = possible.get(loc) or []
             moves = sorted(o for o in opts if (" - " in o and " S " not in o
                                                and " C " not in o) or o.endswith(" H"))
+            others = [o for o in moves if o.endswith(" VIA") and o not in solo]
             for o in moves:
+                if o in others:
+                    continue
                 lines.append(note(o))
                 lines += [f"    {b}" for b in sorted(backing.get(_no_coast(o), []))]
+            if others:
+                # Legal, but many and rarely useful: one comment line, so it
+                # costs little and can't be copied as an order by mistake.
+                start = others[0].split(" - ")[0]
+                dests = ", ".join(o.split(" - ")[1].replace(" VIA", "") for o in others)
+                lines.append(f"# {start} - <to> VIA is also legal, with another power's "
+                             f"fleet convoying, to: {dests}")
+            lines += _in_short(game, power, opts, listed)
             lines.append("")
         return ("Each line below is a complete legal order. After # is what is in the "
-                "destination. Indented under a move are the supports your other units "
-                "could give it; supports of holds and convoys use the forms below the "
-                "list. Pick one order per unit:\n" + "\n".join(lines).rstrip())
+                "destination. Indented under an order are the supports your other units "
+                "could give it. Lines that start with # are more legal orders in short "
+                "form: `# F NTH S: GERMANY A HOL, A HOL - BEL|KIE` means F NTH S A HOL, "
+                "F NTH S A HOL - BEL or F NTH S A HOL - KIE. Pick one order per unit:\n" + "\n".join(lines).rstrip())
 
     for loc in locs:
         lines += sorted(possible.get(loc) or []) + [""]
@@ -276,6 +324,100 @@ def _orders_section(game: Game, power: str) -> str:
     return (f"Adjustments: you {what}. Each line is a complete order:\n"
             + "\n".join(lines).rstrip()
             + ("\nSubmit nothing to waive builds." if n > 0 else ""))
+
+
+def _in_short(game: Game, power: str, opts: list[str], listed: set[str]) -> list[str]:
+    """A unit's legal supports and convoys that aren't `listed` in full.
+
+    One comment line each: `# F NTH S: GERMANY A HOL, A HOL - BEL|KIE`.
+    Supports for other powers matter most here. In gunboat they are one of the
+    few ways to say anything, so the board has to show that they exist, but
+    there are too many to give each its own line.
+    """
+    owner = {u: p for p, pw in game.powers.items() for u in pw.units}
+    cross = cross_power_convoys(game, opts)
+    out = []
+    for kind in ("S", "C"):
+        near, far = [], []
+        for group, wanted in ((near, False), (far, True)):
+            by: dict[str, dict[str, list[str]]] = {}
+            for o in opts:
+                parts = o.split()
+                if parts[2] == kind and o not in listed and (o in cross) == wanted:
+                    unit = " ".join(parts[3:5])
+                    by.setdefault(owner.get(unit, power), {}).setdefault(unit, []).append(
+                        parts[6] if len(parts) > 6 else "")
+            for p, units in sorted(by.items()):
+                forms = []
+                for unit, dests in sorted(units.items()):
+                    to = "|".join(sorted(d for d in dests if d))
+                    forms += [unit] * ("" in dests) + [f"{unit} - {to}"] * bool(to)
+                group.append(f"{'your' if p == power else p} {', '.join(forms)}")
+        if far:
+            near.append(FAR[kind] + "; ".join(far))
+        if near:
+            out.append(f"# {' '.join(opts[0].split()[:2])} {kind}: {'; '.join(near)}")
+    return out
+
+
+def warnings(game: Game, power: str, orders: list[str]) -> list[str]:
+    """Where a legal set of orders works against itself. Facts, not advice.
+
+    Only what is certain whatever anyone else does, so an army ordered to go
+    by convoy counts as gone: an ally may be carrying it. Two units sent to
+    one province is left alone, because a deliberate self-bounce is a sound
+    way to hold it.
+    """
+    if game.phase_type != "M":
+        return []
+    mine = {_base(u.split()[1]): u for u in game.powers[power].units}
+    does = {loc: f"{u} H" for loc, u in mine.items()}       # no order = hold
+    does.update({_base(o.split()[1]): o for o in orders})
+    goes = {loc: _base(o.split()[3]) if o.split()[2] == "-" else None for loc, o in does.items()}
+    solo = alone(game, power)
+    solo.set_orders(power, orders)
+    solo.process()
+    results = {u: [str(r) for r in rs]
+               for u, rs in solo.get_phase_history()[-1].results.items()}
+
+    out = []
+    for order in orders:
+        parts = order.split()
+        tags = results.get(" ".join(parts[:2]), [])
+        if parts[2] in ("S", "C"):
+            helped = _base(parts[4])
+            dest = _base(parts[6]) if len(parts) > 6 else None
+            if helped not in mine:
+                if parts[2] == "S" and dest in mine and goes[dest] is None:
+                    out.append(f"{order}: but your own {mine[dest]} is staying there, and you "
+                               "cannot help dislodge your own unit.")
+            elif goes[helped] != dest or (      # or another coast, where the engine minds
+                    dest and "/" in parts[6] and parts[6] != does[helped].split()[3]
+                    and "void" in tags):
+                out.append(f"{order}: but your {mine[helped]} is ordered {does[helped]}, so "
+                           f"this {'support' if parts[2] == 'S' else 'convoy'} does nothing.")
+        elif parts[2] == "-":
+            at, dest = _base(parts[1]), _base(parts[3])
+            if "no convoy" in tags:
+                out.append(f"{order}: but the fleets you have ordered don't complete the convoy, "
+                           "so it fails unless another power's fleet does.")
+            if dest in mine and goes[dest] is None:
+                out.append(f"{order}: but your own {mine[dest]} is staying there "
+                           f"({does[dest]}), so this fails.")
+            elif (dest in mine and goes[dest] == at and "VIA" not in order + does[dest]
+                  and "bounce" in tags):        # it doesn't, if your own fleet carries one
+                out.append(f"{order}: but your own {mine[dest]} is ordered the other way "
+                           f"({does[dest]}), so this fails.")
+
+    me = game.powers[power]
+    homes = {c for c in me.homes if c in me.centers}
+    ends = {dest or loc for loc, dest in goes.items()}
+    if (game.get_current_phase().startswith("F") and homes and homes <= ends
+            and len(set(me.centers) | ends & set(game.map.scs)) > len(me.units)):
+        out.append(f"All your home centres will be occupied ({', '.join(sorted(homes))}) if these "
+                   "orders succeed. Do you plan to build in Winter? A new unit needs an empty "
+                   "home centre.")
+    return out
 
 
 def _inbox(match: Match, power: str, limit: int = 40) -> str:
@@ -319,6 +461,8 @@ def render(match: Match, power: str, *, inbox: bool = False,
         + f"; done: {len([p for p in ready if p in owing])}/{len(owing)}",
         "", "## You",
         f"- Units: {', '.join(me.units) or 'none'}",
+        *([f"- Dislodged, to retreat or disband: {', '.join(sorted(me.retreats))}"]
+          if me.retreats else []),
         f"- Centres ({len(me.centers)}): {', '.join(sorted(me.centers)) or 'none'}",
     ]
     if notes := match.notes(power).strip():
