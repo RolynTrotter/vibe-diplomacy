@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import re
+import secrets
 import sys
 import time
 
@@ -74,14 +75,18 @@ def brief(match: Match, power: str) -> str:
          "your orders for this phase; checked, with errors explained. "
          "Submitting again replaces them. No orders = everything holds."),
         (seat.format("wait"), "after submitting: blocks until the phase "
-                              "resolves, then shows the new board. `wait --draw` also "
-                              "votes to end the game now as a draw"),
+                              "resolves, then shows the new board. "
+                              + ("It also stops when a message arrives, and shows it. "
+                                 if match.full_press else "") + "`wait --draw` also "
+                              "votes to end the game now as a draw. Add `--timeout 90s` if "
+                              "your shell limits how long a command may run"),
     ]
     if match.full_press:
         cmds += [
             (seat.format("send") + ' --to ENGLAND,GERMANY "your message"',
              "a private message (or --to ALL)"),
-            (seat.format("inbox"), "messages to you and to everyone"),
+            (seat.format("inbox"), "new messages to you and to everyone; `--last 20` shows "
+                                   "the latest 20, read or not"),
         ]
     press = ("Full press: you may negotiate privately with the other powers. "
              "Messages are private and not binding."
@@ -107,14 +112,20 @@ def brief(match: Match, power: str) -> str:
         f"until `board` or `wait` says GAME OVER.",
         "",
         "The game ends when someone reaches 18 centres and wins alone, or when every "
-        "surviving power votes for a draw in the same phase. A draw counts the same for "
+        "surviving power votes for a draw in the same phase. A vote lasts "
+        "only for that phase, and plain `wait` withdraws it. A draw counts the same for "
         "every survivor, and less the more of them share it. "
         + (f"Otherwise it ends after {cfg['max_year']}." if cfg["max_year"] else
            "There is no year limit."),
         "",
-        f"`wait` also says you are done with the phase. It resolves once every "
-        f"power is done, or after {_human(cfg['deadline_s'])}; anything not "
-        f"submitted holds. Retreat "
+        "`wait` also says you are done with the phase. It resolves once every power is done"
+        + (f", or after {_human(cfg['deadline_s'])}" if cfg["deadline_s"] else "")
+        + "; anything not submitted holds. "
+        + ("Submitting again takes back your done and your draw vote, and so does a message "
+           "from another player, until you run `wait` (or `wait --draw`) again. Yours do the same to them. "
+           if match.full_press else
+           "Submitting again takes back your done and your draw vote. ")
+        + "Retreat "
         "and winter-build phases work the same way — `board` shows your options.",
         "",
         "## Orders and rules",
@@ -148,8 +159,7 @@ def _seat(args) -> tuple[Match, str]:
     return Match.by_token(args.seat)
 
 
-def _picture(match: Match) -> str | None:
-    game = match.load()
+def _picture(match: Match, game) -> str | None:
     if game.phase_type != "M" or match.ended():
         return None
     path = mapviz.phase_image(match.path, game)
@@ -157,8 +167,12 @@ def _picture(match: Match) -> str | None:
 
 
 def _show(match: Match, power: str) -> None:
-    """The board, and once the game is over, how to leave notes for the next player."""
-    print(boardmod.render(match, power, picture=_picture(match), teach=False))
+    """The board, and once the game is over, how to leave notes for the next player.
+
+    Records the phase it really showed: orders are for that one."""
+    game = match.load()
+    print(boardmod.render(match, power, picture=_picture(match, game), teach=False, game=game))
+    match.seen(power, game.get_current_phase())
     if (match.carry_over and match.ended()
             and power not in match.config.get("carried_from", [])):
         token = match.config["seats"][power]
@@ -167,14 +181,18 @@ def _show(match: Match, power: str) -> None:
               f'    {DIP} carry-over --seat {token} "your notes"')
 
 
+def _new_messages(match: Match, power: str, ticket: str) -> None:
+    if new := match.read_mail(power, ticket=ticket):
+        print(f"\n## New messages\n{boardmod.letters(new, power)}")
+
+
 def cmd_board(args) -> int:
     match, power = _seat(args)
     match.advance()  # a passed deadline resolves on whoever looks first
     _show(match, power)
-    match.seen(power, match.phase())
     if match.full_press and not match.ended():
-        n = len([m for m in match.inbox(power) if m["sender"] != power])
-        print(f"\nYou have {n} message(s); read them with `inbox`.")
+        if n := len(match.unread(power)):
+            print(f"\nYou have {n} new message(s); read them with `inbox`.")
     return 0
 
 
@@ -207,19 +225,25 @@ def cmd_submit(args) -> int:
         print("Not submitted — fix these and submit the whole set again:")
         for e in checked.errors:
             print(f"  - {e}")
+        if power in match.submitted():
+            print("Your earlier orders are still in, but you are not done until you run `wait`.")
         return 1
     shown = "\n".join(f"  {o}" for o in checked.accepted) or "  (none — everything holds)"
     print(f"Submitted for {phase}:\n{shown}")
     if warned:
         print("\nThese are legal and will be played as written, but check them:")
         print("\n".join(f"  - {w}" for w in warned))
+    if note := boardmod.build_note(game, power, checked.accepted):
+        print(f"\n{note}")
     print("\nYou can submit again to replace these until the phase resolves. "
-          "When you are done, run `wait`.")
+          "You are not done until you run `wait`.")
     return 0
 
 
 def cmd_wait(args) -> int:
     match, power = _seat(args)
+    ticket = match.waiting(power, secrets.token_hex(8))     # before it can read any mail
+    match.advance()
     game = match.load()
     start = game.get_current_phase()
     last = match.seen(power)
@@ -227,32 +251,52 @@ def cmd_wait(args) -> int:
         # It resolved before we got here (often on this seat's own submit).
         print(f"{last} has resolved.\n")
         _show(match, power)
-        match.seen(power, start)
+        _new_messages(match, power, ticket)
         return 0
     if not match.ended() and power in match.owing(game) and power not in match.submitted(game):
         print(f"You have not submitted orders for {start} yet; the phase is waiting "
               "on you. Run `submit` first (with no orders, everything holds).")
         return 1
+    again = "`wait --draw`" if args.draw else "`wait`"
     if not match.ended() and (warned := match.confirm(power, start, draw=args.draw)):
         # `submit` and `wait` are often run together, which would commit the
         # orders before their warnings were read. Stop here once.
         print(f"Not waiting yet: check your {start} orders first.")
         print("\n".join(f"  - {w}" for w in warned))
-        print("Submit again to change them, or run `wait` again to play them as they are.")
+        print(f"Submit again to change them, or run {again} again to play them as they are.")
         return 0
     deadline = time.monotonic() + args.timeout
-    while time.monotonic() < deadline:
+    settled = False
+    while True:
         match.advance()
-        if match.ended() or match.phase() != start:
-            if match.phase() != start:
+        game, ready = match.look()
+        if match.waiting(power) != ticket:
+            print("Stopped: a newer `wait` is running for you.")
+            return 0
+        if match.ended() or game.get_current_phase() != start:
+            if game.get_current_phase() != start:
                 print(f"{start} has resolved.\n")
             _show(match, power)
-            match.seen(power, match.phase())
+            _new_messages(match, power, ticket)
             return 0
+        if power not in ready:          # a message, or another command of its own
+            if not settled:
+                settled = True          # messages often come a few at a time
+                time.sleep(args.poll)
+                continue
+            _new_messages(match, power, ticket)
+            print(f"\nYou are not done with {start}"
+                  f"{', and have no draw vote in,' if args.draw else ''} "
+                  f"until you run {again} again.")
+            return 0
+        if time.monotonic() >= deadline:
+            break
         time.sleep(args.poll)
-    game = match.load()
-    print(f"Still waiting on {start}: {len(match.readied(game))}/"
-          f"{len(match.owing(game))} powers are done. Run `wait` again.")
+    left = [p for p in match.owing(game) if p not in ready]
+    print(f"You are done with {start}. Still waiting on {', '.join(left) or 'nobody'}. "
+          f"Run {again} again.")
+    if line := boardmod.draw_line(match, game, power):
+        print(line + ".")
     return 0
 
 
@@ -260,7 +304,8 @@ def cmd_send(args) -> int:
     match, power = _seat(args)
     to = [t for t in re.split(r"[,\s]+", args.to) if t]
     sent = match.send(power, to, " ".join(args.message))
-    print(f"Sent to {', '.join(sent)}." if sent else "Nothing sent (empty message?).")
+    print(f"Sent to {', '.join(sent)}." if sent else 
+          "Nothing sent: the game is over, you are out of it, or the message is empty.")
     return 0
 
 
@@ -281,7 +326,8 @@ def cmd_carry_over(args) -> int:
 
 def cmd_inbox(args) -> int:
     match, power = _seat(args)
-    print(boardmod._inbox(match, power, limit=args.last))
+    print(boardmod.letters(match.read_mail(power, last=args.last or 0), power)
+          or "No new messages. `inbox --last 20` shows the latest 20, read or not.")
     return 0
 
 
@@ -439,7 +485,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--to", required=True, help="POWER[,POWER...] or ALL")
     s.add_argument("message", nargs="+")
     s = seat_cmd("inbox", cmd_inbox, "[player] read your messages (full press)")
-    s.add_argument("--last", type=int, default=60)
+    s.add_argument("--last", type=int, metavar="N",
+                   help="the latest N, read or not, with your own (default: only new ones)")
     s = seat_cmd("carry-over", cmd_carry_over,
                  "[player] after the game: notes for the next player")
     s.add_argument("text", nargs="+")

@@ -31,7 +31,7 @@ READING = (
 
 RULES = (
     "- Supply centres change hands only when a unit is in them after a Fall "
-    "turn. A centre you leave empty in Spring is still yours unless another "
+    "turn, including one that retreated there. A centre you leave empty in Spring is still yours unless another "
     "power's unit is standing in it when Fall ends. Each winter you build or "
     "disband to match your centre count.\n"
     "- A support only counts if the supported unit makes exactly that move. "
@@ -414,23 +414,34 @@ def warnings(game: Game, power: str, orders: list[str]) -> list[str]:
                 out.append(f"{order}: but your own {mine[dest]} is ordered the other way "
                            f"({does[dest]}), so this fails.")
 
-    me = game.powers[power]
-    homes = {c for c in me.homes if c in me.centers}
-    ends = {dest or loc for loc, dest in goes.items()}
-    if (game.get_current_phase().startswith("F") and homes and homes <= ends
-            and len(set(me.centers) | ends & set(game.map.scs)) > len(me.units)):
-        out.append(f"All your home centres will be occupied ({', '.join(sorted(homes))}) if these "
-                   "orders succeed. Do you plan to build in Winter? A new unit needs an empty "
-                   "home centre.")
     return out
 
 
+def build_note(game: Game, power: str, orders: list[str]) -> str:
+    """Said once, on `submit`, if no home centre may be free to build in.
+
+    A question, not a mistake: builds may not come, so it never holds up `wait`."""
+    if game.phase_type != "M" or not game.get_current_phase().startswith("F"):
+        return ""
+    me = game.powers[power]
+    goes = {_base(u.split()[1]): _base(u.split()[1]) for u in me.units}
+    goes.update({_base(o.split()[1]): _base(o.split()[3]) for o in orders if o.split()[2] == "-"})
+    homes, ends = {c for c in me.homes if c in me.centers}, set(goes.values())
+    if not homes or not homes <= ends or (
+            len(set(me.centers) | ends & set(game.map.scs)) <= len(me.units)):
+        return ""
+    return (f"All your home centres will be occupied ({', '.join(sorted(homes))}) if these "
+            "orders succeed. Do you plan to build in Winter? A new unit needs an empty "
+            "home centre.")
+
+
 def _inbox(match: Match, power: str, limit: int = 40) -> str:
-    msgs = match.inbox(power)
-    if not msgs:
-        return "_(no messages yet)_"
+    return letters(match.inbox(power)[-limit:], power) or "_(no messages yet)_"
+
+
+def letters(msgs: list[dict], power: str) -> str:
     lines = []
-    for m in msgs[-limit:]:
+    for m in msgs:
         if m["sender"] == power:
             lines.append(f"- [{m['phase']}] you → {', '.join(m['to'])}: {m['body']}")
         else:
@@ -440,15 +451,22 @@ def _inbox(match: Match, power: str, limit: int = 40) -> str:
     return "\n".join(lines)
 
 
+def draw_line(match: Match, game: Game, power: str) -> str:
+    """How many have voted for a draw, never who."""
+    votes, alive = match.draw_votes(game)
+    return (f"Draw votes this phase: {len(votes)} of {len(alive)}"
+            + (", including yours" if power in votes else "") if votes else "")
+
+
 def render(match: Match, power: str, *, inbox: bool = False,
-           picture: str | None = None, teach: bool = True) -> str:
+           picture: str | None = None, teach: bool = True, game: Game | None = None) -> str:
     """The board for `power` this phase, as markdown.
 
     `teach` adds what never changes: the rules, the order forms and how to
     read the list of orders. Model seats start from nothing on every call, so
     they need it each time; an agent seat has it once, in its brief.
     """
-    game = match.load()
+    game = game or match.load()
     phase = game.get_current_phase()
     me = game.powers[power]
     press = "full press" if match.full_press else "gunboat (no messages)"
@@ -457,8 +475,9 @@ def render(match: Match, power: str, *, inbox: bool = False,
         out += ["", f"**GAME OVER — {match.ended()}.**", "", "## Final supply centres",
                 _standings(game, power)]
         return "\n".join(out)
-    if not me.units and not me.centers:
-        out += ["", "You have been eliminated. Nothing more to do."]
+    if not match.alive(game, power):
+        out += ["", "You have been eliminated. Nothing more to do.",
+                "", "## Last moves", _last_phase(match, game)]
         return "\n".join(out)
 
     sub = match.submitted(game)
@@ -469,6 +488,7 @@ def render(match: Match, power: str, *, inbox: bool = False,
         f"Submitted this phase: {len([p for p in sub if p in owing])}/{len(owing)}"
         + (" (including you)" if power in sub else "")
         + f"; done: {len([p for p in ready if p in owing])}/{len(owing)}",
+        *([line] if (line := draw_line(match, game, power)) else []),
         "", "## You",
         f"- Units: {', '.join(me.units) or 'none'}",
         *([f"- Dislodged, to retreat or disband: {', '.join(sorted(me.retreats))}"]
@@ -490,7 +510,9 @@ def render(match: Match, power: str, *, inbox: bool = False,
         "", f"## Supply centres ({len(game.map.scs)}; 18 wins)", _standings(game, power),
     ]
     out += ["", "## Everyone's units"] + [
-        f"- {p}: {', '.join(game.powers[p].units) or 'none'}" for p in sorted(game.powers)]
+        f"- {p}: {', '.join(game.powers[p].units) or 'none'}"
+        + (f" (dislodged: {', '.join(sorted(game.powers[p].retreats))})"
+           if game.powers[p].retreats else "") for p in sorted(game.powers)]
     out += ["", "## Last moves", _last_phase(match, game)]
     mine = _my_outcomes(match, game, power)
     if mine:
