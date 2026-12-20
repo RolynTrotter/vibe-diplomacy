@@ -240,6 +240,14 @@ def _write(path: Path, text: str) -> None:
     tmp.replace(path)
 
 
+def _said(path: Path) -> str:
+    """What a marker file says; nothing if it isn't there, or has just gone."""
+    try:
+        return path.read_text().strip()
+    except FileNotFoundError:
+        return ""
+
+
 def _year(phase: str) -> int:
     return int(phase[1:5]) if len(phase) >= 5 and phase[1:5].isdigit() else 0
 
@@ -358,8 +366,7 @@ class Match:
         phase = game.get_current_phase()
         out = []
         for p in self.powers:
-            f = self._pending(p)
-            if f.exists() and json.loads(f.read_text()).get("phase") == phase:
+            if json.loads(_said(self._pending(p)) or "{}").get("phase") == phase:
                 out.append(p)
         return out
 
@@ -367,7 +374,19 @@ class Match:
         """Powers that have declared themselves done with this phase."""
         phase = (game or self.load()).get_current_phase()
         d = self.path / "ready"
-        return [p for p in self.powers if (d / p).exists() and (d / p).read_text().strip() == phase]
+        return [p for p in self.powers if _said(d / p) == phase]
+
+    @staticmethod
+    def alive(game: Game, power: str) -> bool:
+        """Still playing: a lone dislodged unit may yet retreat into a centre."""
+        me = game.powers[power]
+        return bool(me.units or me.centers or me.retreats)
+
+    def look(self) -> tuple[Game, list[str]]:
+        """The game and who is Ready, as they stood at one moment."""
+        with self._lock():
+            game = self.load()
+            return game, self.readied(game)
 
     def set_ready(self, power: str, ready: bool = True, *, phase: str | None = None) -> bool:
         """Declare `power` done with the phase (or not). Ready resolves the
@@ -420,10 +439,11 @@ class Match:
                 raise LateOrders(f"{phase} has already resolved (it is now {current}); "
                                  f"these orders were not used")
             checked = check_orders(game, power, orders)
+            if warned is not None:      # even if refused: it wants to change them
+                (self.path / "ready" / power).unlink(missing_ok=True)
+                (self.path / "draw" / power).unlink(missing_ok=True)
             if checked.ok or partial:
                 if warned is not None:
-                    (self.path / "ready" / power).unlink(missing_ok=True)
-                    (self.path / "draw" / power).unlink(missing_ok=True)
                     self._set_warned(power, current, warned)
                 f = self._pending(power)
                 f.parent.mkdir(exist_ok=True)
@@ -447,8 +467,9 @@ class Match:
                 return None
             game = self.load()
             cfg = self.config
-            if agreed := self.draw_agreed(game):
-                self._set_config(ended=f"draw between {', '.join(agreed)}")
+            votes, alive = self.draw_votes(game)
+            if votes == alive:
+                self._set_config(ended=f"draw between {', '.join(alive)}")
                 self.write_log()
                 return None
             owing = self.owing(game)
@@ -545,33 +566,53 @@ class Match:
         yet: then return those and leave it un-Ready. One step, so a `submit`
         running at the same time falls wholly before or after it.
 
+        Nor is it Ready while it has messages it has not read.
+
         `draw` also votes to end the game now as a draw. The vote lasts until
-        the phase resolves or the seat submits again."""
+        the phase resolves, the seat submits or confirms again without it, or
+        a message reaches it."""
         f = self.path / "warned" / f"{power}.json"
+        read = self.path / "read" / power
         with self._lock():
+            if not read.exists():           # from now on `send` un-Readies it
+                read.parent.mkdir(exist_ok=True)
+                _write(read, "0")
             data = json.loads(f.read_text()) if f.exists() else {}
             if data.get("phase") == phase and data["warnings"] and not data["told"]:
                 _write(f, json.dumps({**data, "told": True}))
                 return data["warnings"]
+            if self.unread(power):
+                return []
             if not self.ended() and self.phase() == phase:
                 (self.path / "ready").mkdir(exist_ok=True)
                 _write(self.path / "ready" / power, phase)
                 if draw:
                     (self.path / "draw").mkdir(exist_ok=True)
                     _write(self.path / "draw" / power, phase)
+                else:
+                    (self.path / "draw" / power).unlink(missing_ok=True)
         self.advance()
         return []
 
-    def draw_agreed(self, game: Game) -> list[str]:
-        """The surviving powers, if every one voted for a draw this phase."""
-        alive = [p for p in self.powers if game.powers[p].units or game.powers[p].centers]
-        votes = [f for p in alive if (f := self.path / "draw" / p).exists()
-                 and f.read_text().strip() == game.get_current_phase()]
-        return alive if len(votes) == len(alive) else []
+    def draw_votes(self, game: Game) -> tuple[list[str], list[str]]:
+        """Who voted for a draw this phase, and every power that must."""
+        alive = [p for p in self.powers if self.alive(game, p)]
+        phase = game.get_current_phase()
+        return [p for p in alive if _said(self.path / "draw" / p) == phase], alive
+
+    def waiting(self, power: str, ticket: str = "") -> str:
+        """The seat's newest `wait`; a new one given here replaces the last,
+        so one left running in the background can't read its messages."""
+        f = self.path / "waiting" / power
+        if ticket:
+            f.parent.mkdir(exist_ok=True)
+            _write(f, ticket)
+        return ticket or _said(f)
 
     # -- press --------------------------------------------------------------- #
     def send(self, sender: str, to: list[str], body: str) -> list[str]:
-        """Record one message. Returns the recipients it went to."""
+        """Record one message. Returns the recipients it went to: none if the
+        game is over or the sender is out of it."""
         if not self.full_press:
             raise MatchError("this is a gunboat game: no messages")
         to = [t.upper() for t in to]
@@ -585,22 +626,60 @@ class Match:
         body = body.strip()
         if not body or not to:
             return []
-        entry = {"phase": self.phase(), "sender": sender, "to": to,
-                 "body": body, "time": time.time()}
         with self._lock(), open(self.path / "mail.jsonl", "a") as fh:
+            game = self.load()
+            if self.ended() or not self.alive(game, sender):
+                return []
+            entry = {"phase": game.get_current_phase(), "sender": sender, "to": to,
+                     "body": body, "time": time.time()}
             fh.write(json.dumps(entry) + "\n")
+            # An agent seat reads it before its orders or its vote for a draw
+            # can be final. Model seats, which wait for nothing, have no file there.
+            for p in self.powers:
+                if p != sender and (p in to or ALL in to) and (self.path / "read" / p).exists():
+                    (self.path / "ready" / p).unlink(missing_ok=True)
+                    (self.path / "draw" / p).unlink(missing_ok=True)
         return to
 
     def messages(self) -> list[dict]:
         f = self.path / "mail.jsonl"
         if not f.exists():
             return []
-        return [json.loads(line) for line in f.read_text().splitlines() if line.strip()]
+        # Up to the last newline: `send` may be halfway through adding a line.
+        done = f.read_bytes().rpartition(b"\n")[0].decode()
+        return [json.loads(line) for line in done.split("\n") if line.strip()]
+
+    def unread(self, power: str) -> list[dict]:
+        """Messages from others that this seat has not been shown."""
+        f = self.path / "read" / power
+        return self._to(power, self.messages()[int(f.read_text()) if f.exists() else 0:])
+
+    def read_mail(self, power: str, last: int = 0, *, ticket: str = "") -> list[dict]:
+        """The unread messages, now counted as shown; or the `last` few of the
+        whole exchange, or more if more than that are unread. Nothing, and
+        nothing counted, for a `wait` whose `ticket` has been replaced."""
+        f = self.path / "read" / power
+        with self._lock():
+            if ticket and self.waiting(power) != ticket:
+                return []
+            n, all_ = int(_said(f) or 0), self.messages()
+            f.parent.mkdir(exist_ok=True)
+            _write(f, str(len(all_)))
+        new = self._to(power, all_[n:])
+        if not last:
+            return new
+        both = self._to(power, all_, sent=True)
+        start = min([len(both) - last, *(both.index(m) for m in new[:1])])
+        return both[max(start, 0):]
+
+    @staticmethod
+    def _to(power: str, msgs: list[dict], sent: bool = False) -> list[dict]:
+        return [m for m in msgs if (m["sender"] == power and sent)
+                or (m["sender"] != power and (power in m["to"] or ALL in m["to"]))]
 
     def inbox(self, power: str) -> list[dict]:
         """Messages to `power`, to everyone, or from `power`, oldest first."""
-        return [m for m in self.messages()
-                if m["sender"] == power or power in m["to"] or ALL in m["to"]]
+        return self._to(power, self.messages(), sent=True)
 
     # -- notes and carry-over notes -------------------------------------------- #
     def notes(self, power: str) -> str:

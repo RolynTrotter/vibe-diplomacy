@@ -609,19 +609,25 @@ def test_no_warning_contradicts_an_ally_who_carries_the_army(games):
     assert len(said) == 1 and "unless another power's fleet does" in said[0]
 
 
-def test_fall_warning_when_no_home_centre_will_be_free_to_build(games):
+def test_fall_note_when_no_home_centre_will_be_free_to_build(games, capsys):
     m = Match.create("h")
     units = {"GERMANY": ["A BER", "A KIE", "A MUN", "F DEN"]}
     centres = {"GERMANY": ["BER", "KIE", "MUN", "DEN", "HOL"]}
     g = position(m, "F1905M", units, centres)
-    said = board.warnings(g, "GERMANY", ["A BER H"])
-    assert len(said) == 1 and "plan to build in Winter?" in said[0]
-    assert not board.warnings(g, "GERMANY", ["A MUN - BUR"])                  # vacates one
-    assert board.warnings(g, "GERMANY", ["A BER - KIE", "A KIE - MUN", "A MUN - BER"])
+    said = board.build_note(g, "GERMANY", ["A BER H"])
+    assert "plan to build in Winter?" in said
+    assert not board.build_note(g, "GERMANY", ["A MUN - BUR"])                  # vacates one
+    assert board.build_note(g, "GERMANY", ["A BER - KIE", "A KIE - MUN", "A MUN - BER"])
     g = position(m, "F1905M", units, {"GERMANY": ["BER", "KIE", "MUN", "DEN"]})
-    assert not board.warnings(g, "GERMANY", [])                               # no build coming
+    assert not board.build_note(g, "GERMANY", [])                               # no build coming
     g = position(m, "S1905M", units, centres)
-    assert not board.warnings(g, "GERMANY", [])                               # time yet
+    assert not board.build_note(g, "GERMANY", [])                               # time yet
+    g = position(m, "F1905M", units, centres)                                # never holds up `wait`
+    seat = ["--seat", token(m, "GERMANY")]
+    cli.main(["submit", *seat, "A BER H"])
+    assert "plan to build in Winter?" in capsys.readouterr().out
+    cli.main(["wait", *seat, "--timeout", "0s"])
+    assert m.phase() != "F1905M"
 
 
 def test_winter_says_when_builds_are_lost(games):
@@ -695,6 +701,106 @@ def test_a_wait_during_a_submit_never_readies_the_new_orders(games, monkeypatch)
     assert "FRANCE" not in m.readied()                      # told, not yet confirmed
     cli.main(["wait", *seat, "--timeout", "0s"])
     assert "FRANCE" in m.readied()
+
+
+def test_a_message_wakes_a_waiting_seat_and_takes_back_its_done(games, capsys):
+    m = Match.create("mail", press="full")
+    fr, en = (["--seat", token(m, p)] for p in ("FRANCE", "ENGLAND"))
+    wait = lambda *a: (cli.main(["wait", *fr, "--timeout", "0s", "--poll", "0", *a]),
+                       capsys.readouterr().out)[1]
+    cli.main(["submit", *fr, "A PAR H"])
+    capsys.readouterr()
+    left = "AUSTRIA, ENGLAND, GERMANY, ITALY, RUSSIA, TURKEY"
+    assert f"Still waiting on {left}." in wait() and "FRANCE" in m.readied()
+    m.send("ITALY", ["RUSSIA"], "not for France")
+    assert "FRANCE" in m.readied()
+    cli.main(["send", *en, "--to", "FRANCE", "Channel DMZ?"])
+    assert "FRANCE" not in m.readied()                      # before it could be final
+    capsys.readouterr()
+    told = wait("--draw")
+    assert "ENGLAND → you: Channel DMZ?" in told and "until you run `wait --draw` again" in told
+    assert "FRANCE" not in m.readied()
+    told = wait("--draw")
+    assert "Channel" not in told and "Draw votes this phase: 1 of 7, including yours" in told
+    assert "FRANCE" in m.readied()
+    m.send("ENGLAND", ["FRANCE"], "Wait, no draw")          # the vote goes too
+    assert not m.draw_votes(m.load())[0]
+    m.send("ITALY", ["FRANCE"], "\u2028 odd line break")
+    cli.main(["inbox", *fr, "--last", "1"])                 # never skips an unread one
+    both = capsys.readouterr().out
+    assert "Wait, no draw" in both and "odd line" in both and "DMZ" not in both
+    cli.main(["inbox", *fr])
+    assert "No new messages" in capsys.readouterr().out
+    cli.main(["inbox", *fr, "--last", "5"])
+    assert "Channel DMZ?" in capsys.readouterr().out
+
+
+def test_wait_never_says_done_when_the_seat_is_not(games, monkeypatch, capsys):
+    m = Match.create("notdone", press="full")
+    seat = ["--seat", token(m, "FRANCE")]
+    cli.main(["submit", *seat, "A PAR H"])
+
+    def during(act):
+        """What `wait --draw` says if `act` happens while it waits."""
+        acts = [act]
+        monkeypatch.setattr(cli.time, "sleep", lambda s: acts and acts.pop()())
+        capsys.readouterr()
+        cli.main(["wait", *seat, "--draw", "--timeout", "1h"])
+        return capsys.readouterr().out
+
+    def read_elsewhere():
+        m.send("ENGLAND", ["FRANCE"], "hello")
+        cli.main(["inbox", *seat])
+
+    for act in (read_elsewhere, lambda: cli.main(["submit", *seat, "A PAR - BUR"]),
+                lambda: cli.main(["submit", *seat, "A PAR - LON"])):     # refused
+        assert "have no draw vote in, until you run `wait --draw` again" in during(act)
+        assert "FRANCE" not in m.readied() and not m.draw_votes(m.load())[0]
+
+    def replaced():
+        m.waiting("FRANCE", "newer")
+        m.send("ENGLAND", ["FRANCE"], "for the newer one")
+    assert "newer `wait`" in during(replaced) and len(m.unread("FRANCE")) == 1
+
+    def replaced_by_one_that_shows_a_new_board():
+        m.advance(force=True)
+        cli.main(["wait", *seat])
+        m.send("ENGLAND", ["FRANCE"], "for the next one")
+    cli.main(["inbox", *seat])
+    cli.main(["submit", *seat, "A PAR H"])
+    during(replaced_by_one_that_shows_a_new_board)
+    assert len(m.unread("FRANCE")) == 1
+
+
+def test_orders_are_for_the_board_that_was_shown(games, monkeypatch, capsys):
+    m = Match.create("shown")
+    seat = ["--seat", token(m, "FRANCE")]
+    render = board.render
+
+    def resolves_just_after(*a, **kw):
+        text = render(*a, **kw)
+        m.advance(force=True)
+        return text
+    monkeypatch.setattr(board, "render", resolves_just_after)
+    cli.main(["board", *seat])
+    assert "S1901M" in capsys.readouterr().out and m.phase() == "F1901M"
+    assert cli.main(["submit", *seat, "A PAR - BUR"]) == 1 and not m.submitted()
+
+
+def test_only_the_living_count_and_a_dislodged_unit_lives(games):
+    m = Match.create("living", press="full")
+    g = position(m, "S1902M", {"GERMANY": ["A BEL"], "FRANCE": ["A BUR", "A PIC"], "ITALY": ["A ROM"]},
+                 {**dict.fromkeys(m.powers, []), "FRANCE": ["PAR"], "ITALY": ["ROM"]})
+    g.set_orders("FRANCE", ["A BUR - BEL", "A PIC S A BUR - BEL"])
+    g.process()
+    m.save(g)
+    assert m.phase() == "S1902R"
+    m.confirm("FRANCE", m.phase(), draw=True)
+    m.confirm("ITALY", m.phase(), draw=True)
+    assert not m.ended() and "eliminated" not in board.render(m, "GERMANY")
+    assert m.send("GERMANY", ["ALL"], "still here")
+    m.confirm("FRANCE", m.phase())
+    assert not m.send("TURKEY", ["ALL"], "from the grave") and not m.unread("ITALY")[1:]
 
 
 def test_supports_for_cross_power_convoys_are_told_apart(games):
