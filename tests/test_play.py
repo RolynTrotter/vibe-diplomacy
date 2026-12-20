@@ -753,3 +753,20 @@ def test_board_shows_every_legal_order(games):
         # A support may name a coast, but the form without it always counts.
         legal = {o[:-3] if " S " in o and " - " in o and o[-3] == "/" else o for o in legal}
         assert shown == legal, power
+
+
+def test_agents_get_the_rules_once_in_the_brief(games, capsys):
+    m = Match.create("t")
+    seat = ["--seat", token(m, "FRANCE")]
+    fixed = (board.SYNTAX, board.RULES, board.READING.strip())
+    assert all(t in cli.brief(m, "FRANCE") for t in fixed)
+    cli.main(["board", *seat])
+    first = capsys.readouterr().out
+    cli.main(["submit", *seat, "A PAR - BUR"])
+    m.advance(force=True)
+    capsys.readouterr()
+    cli.main(["wait", *seat])
+    later = capsys.readouterr().out
+    assert not any(t in first + later for t in fixed)
+    assert "\nA PAR - BUR   #" in first and "\nA BUR - MUN   #" in later    # the orders stay
+    assert all(t in board.render(m, "FRANCE") for t in fixed)            # model seats

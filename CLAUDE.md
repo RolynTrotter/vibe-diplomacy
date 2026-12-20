@@ -15,7 +15,8 @@ Read `README.md` for how a match runs.
   moves, what happened to its last orders, its messages, and the commands.
   It never sees harness instructions, source paths, Python, setup, or hints
   about what to order. Anything a seat needs belongs in `board.render` (shown
-  identically to agent seats and model seats) or in `cli.brief`, which has to
+  identically to agent seats and model seats, except that agents get the rules
+  and order forms once, in the brief) or in `cli.brief`, which has to
   fit on one screen (`tests/test_play.py` checks this).
 - **A player makes no decisions the code already knows.** It doesn't pick a
   tool, a branch or a file. Three commands, plus two for full press.

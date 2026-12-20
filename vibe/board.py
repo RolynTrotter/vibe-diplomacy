@@ -21,6 +21,14 @@ SYNTAX = (
     "Use F for fleets. Text after # is ignored. Units you don't order hold."
 )
 
+READING = (
+    "Each line in the list of orders is a complete legal order. After # is what is in the "
+    "destination. Indented under an order are the supports your other units "
+    "could give it. Lines that start with # are more legal orders in short "
+    "form: `# F NTH S: GERMANY A HOL, A HOL - BEL|KIE` means F NTH S A HOL, "
+    "F NTH S A HOL - BEL or F NTH S A HOL - KIE. "
+)
+
 RULES = (
     "- Supply centres change hands only when a unit is in them after a Fall "
     "turn. A centre you leave empty in Spring is still yours unless another "
@@ -234,7 +242,7 @@ def _reach(game: Game, power: str) -> str:
     return "\n".join(out)
 
 
-def _orders_section(game: Game, power: str) -> str:
+def _orders_section(game: Game, power: str, teach: bool = True) -> str:
     """Every move each unit can make, written as the order itself, one per line.
 
     One order per line, in the exact syntax, because a model will copy a line
@@ -308,11 +316,8 @@ def _orders_section(game: Game, power: str) -> str:
                              f"fleet convoying, to: {dests}")
             lines += _in_short(game, power, opts, listed)
             lines.append("")
-        return ("Each line below is a complete legal order. After # is what is in the "
-                "destination. Indented under an order are the supports your other units "
-                "could give it. Lines that start with # are more legal orders in short "
-                "form: `# F NTH S: GERMANY A HOL, A HOL - BEL|KIE` means F NTH S A HOL, "
-                "F NTH S A HOL - BEL or F NTH S A HOL - KIE. Pick one order per unit:\n" + "\n".join(lines).rstrip())
+        return ((READING if teach else "") + "Pick one order per unit:\n"
+                + "\n".join(lines).rstrip())
 
     for loc in locs:
         lines += sorted(possible.get(loc) or []) + [""]
@@ -436,8 +441,13 @@ def _inbox(match: Match, power: str, limit: int = 40) -> str:
 
 
 def render(match: Match, power: str, *, inbox: bool = False,
-           picture: str | None = None) -> str:
-    """The board for `power` this phase, as markdown."""
+           picture: str | None = None, teach: bool = True) -> str:
+    """The board for `power` this phase, as markdown.
+
+    `teach` adds what never changes: the rules, the order forms and how to
+    read the list of orders. Model seats start from nothing on every call, so
+    they need it each time; an agent seat has it once, in its brief.
+    """
     game = match.load()
     phase = game.get_current_phase()
     me = game.powers[power]
@@ -475,7 +485,8 @@ def render(match: Match, power: str, *, inbox: bool = False,
     if reach := _reach(game, power):
         out += ["", "## Who can move into each centre this turn", reach]
     out += [
-        "", "## Your orders this phase", _orders_section(game, power), "", SYNTAX,
+        "", "## Your orders this phase", _orders_section(game, power, teach),
+        *(["", SYNTAX] if teach else []),
         "", f"## Supply centres ({len(game.map.scs)}; 18 wins)", _standings(game, power),
     ]
     out += ["", "## Everyone's units"] + [
@@ -491,5 +502,6 @@ def render(match: Match, power: str, *, inbox: bool = False,
         out += ["", "## Messages", _inbox(match, power)]
     if picture:
         out += ["", f"A picture of the board is at {picture}"]
-    out += ["", "## Rules", RULES]
+    if teach:
+        out += ["", "## Rules", RULES]
     return "\n".join(out)

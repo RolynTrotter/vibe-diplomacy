@@ -107,6 +107,14 @@ def brief(match: Match, power: str) -> str:
         f"submitted holds. Retreat "
         "and winter-build phases work the same way — `board` shows your options.",
         "",
+        "## Orders and rules",
+        "",
+        boardmod.READING.strip(),
+        "",
+        boardmod.SYNTAX,
+        "",
+        boardmod.RULES,
+        "",
         "These commands are all you need. Nothing else on this computer is part "
         "of the game; there is no need to read any files or source code.",
     ]
@@ -140,7 +148,7 @@ def _picture(match: Match) -> str | None:
 
 def _show(match: Match, power: str) -> None:
     """The board, and once the game is over, how to leave notes for the next player."""
-    print(boardmod.render(match, power, picture=_picture(match)))
+    print(boardmod.render(match, power, picture=_picture(match), teach=False))
     if (match.carry_over and match.ended()
             and power not in match.config.get("carried_from", [])):
         token = match.config["seats"][power]
