@@ -642,7 +642,7 @@ def test_convoys_by_other_powers_fleets_take_one_line(games):
     assert "- TUN" not in reach and "Only by a convoy" in reach and "TUN" in reach
     assert m.submit("AUSTRIA", ["A GRE - TUN VIA"]).ok                        # still legal
     # With your own fleet it is an ordinary option, listed in full.
-    g = position(m, "F1902M", {"ITALY": ["A GRE", "F ION"]})
+    g = position(m, "F1902M", {"ITALY": ["A GRE", "F ION"]}, {"ITALY": ["NAP"]})
     assert "\nA GRE - TUN VIA   #" in board._orders_section(g, "ITALY")
     assert "A GRE (convoy)" in board._reach(g, "ITALY")
 
