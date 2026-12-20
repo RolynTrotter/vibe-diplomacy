@@ -423,6 +423,7 @@ class Match:
             if checked.ok or partial:
                 if warned is not None:
                     (self.path / "ready" / power).unlink(missing_ok=True)
+                    (self.path / "draw" / power).unlink(missing_ok=True)
                     self._set_warned(power, current, warned)
                 f = self._pending(power)
                 f.parent.mkdir(exist_ok=True)
@@ -437,6 +438,7 @@ class Match:
 
     def advance(self, *, force: bool = False) -> dict | None:
         """Resolve the phase if everyone is Ready, its deadline passed, or forced.
+        If every surviving power voted for a draw, end the game instead.
 
         Returns what resolved, or None if the phase is still open.
         """
@@ -445,6 +447,10 @@ class Match:
                 return None
             game = self.load()
             cfg = self.config
+            if agreed := self.draw_agreed(game):
+                self._set_config(ended=f"draw between {', '.join(agreed)}")
+                self.write_log()
+                return None
             owing = self.owing(game)
             done = set(self.readied(game))
             late = (cfg.get("deadline_s") and not self.runner_busy() and
@@ -503,7 +509,7 @@ class Match:
         if game.is_game_done:
             leader = max(self.powers, key=lambda p: len(game.powers[p].centers))
             ended = f"solo {leader}" if len(game.powers[leader].centers) >= 18 else "draw"
-        elif _year(game.get_current_phase()) > self.config.get("max_year", 9999):
+        elif _year(game.get_current_phase()) > (self.config.get("max_year") or 9999):
             ended = f"year cap {self.config['max_year']}"
         self._set_config(phase_started=time.time(), ended=ended)
         self.write_log()
@@ -534,10 +540,13 @@ class Match:
         told = f.exists() and json.loads(f.read_text()) == {**now, "told": True}
         _write(f, json.dumps({**now, "told": told}))
 
-    def confirm(self, power: str, phase: str) -> list[str]:
+    def confirm(self, power: str, phase: str, *, draw: bool = False) -> list[str]:
         """Declare `power` Ready, unless it has warnings it has not been told
         yet: then return those and leave it un-Ready. One step, so a `submit`
-        running at the same time falls wholly before or after it."""
+        running at the same time falls wholly before or after it.
+
+        `draw` also votes to end the game now as a draw. The vote lasts until
+        the phase resolves or the seat submits again."""
         f = self.path / "warned" / f"{power}.json"
         with self._lock():
             data = json.loads(f.read_text()) if f.exists() else {}
@@ -547,8 +556,18 @@ class Match:
             if not self.ended() and self.phase() == phase:
                 (self.path / "ready").mkdir(exist_ok=True)
                 _write(self.path / "ready" / power, phase)
+                if draw:
+                    (self.path / "draw").mkdir(exist_ok=True)
+                    _write(self.path / "draw" / power, phase)
         self.advance()
         return []
+
+    def draw_agreed(self, game: Game) -> list[str]:
+        """The surviving powers, if every one voted for a draw this phase."""
+        alive = [p for p in self.powers if game.powers[p].units or game.powers[p].centers]
+        votes = [f for p in alive if (f := self.path / "draw" / p).exists()
+                 and f.read_text().strip() == game.get_current_phase()]
+        return alive if len(votes) == len(alive) else []
 
     # -- press --------------------------------------------------------------- #
     def send(self, sender: str, to: list[str], body: str) -> list[str]:
@@ -649,8 +668,8 @@ class Match:
                      if l.strip()]
         players = cfg.get("players") or {}
         out = [f"# {cfg['name']}",
-               f"{'Full press' if self.full_press else 'Gunboat'}, ends after "
-               f"{cfg['max_year']}."]
+               f"{'Full press' if self.full_press else 'Gunboat'}, "
+               + (f"ends after {cfg['max_year']}." if cfg["max_year"] else "no year limit.")]
         if players:
             out += ["", "Seats: " + ", ".join(f"{p} {players[p]}" for p in self.powers
                                               if p in players)]

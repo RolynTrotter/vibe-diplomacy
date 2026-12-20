@@ -46,14 +46,18 @@ def _human(seconds: int) -> str:
     return f"{seconds // 60} minutes" if seconds % 60 == 0 else f"{seconds} seconds"
 
 
+def _until(max_year: int) -> str:
+    return f"ends after {max_year}" if max_year else "no year limit"
+
+
 def settings_line(match: Match) -> str:
     """Everything the match was created with, on one line."""
     cfg = match.config
     run = cfg.get("run") or {}
     seats = (f"seats {run['model']}" + (f" @ {run['base_url']}" if run.get("base_url") else "")
              if run.get("model") else "seats: none set (pass --model to `run`)")
-    return (f"{cfg['name']}: press {cfg.get('press', 'none')} · ends after "
-            f"{cfg['max_year']} · phase deadline {_human(cfg['deadline_s'])} · {seats}")
+    return (f"{cfg['name']}: press {cfg.get('press', 'none')} · "
+            f"{_until(cfg['max_year'])} · phase deadline {_human(cfg['deadline_s'])} · {seats}")
 
 
 def _count(n: int) -> str:
@@ -70,7 +74,8 @@ def brief(match: Match, power: str) -> str:
          "your orders for this phase; checked, with errors explained. "
          "Submitting again replaces them. No orders = everything holds."),
         (seat.format("wait"), "after submitting: blocks until the phase "
-                              "resolves, then shows the new board"),
+                              "resolves, then shows the new board. `wait --draw` also "
+                              "votes to end the game now as a draw"),
     ]
     if match.full_press:
         cmds += [
@@ -99,8 +104,13 @@ def brief(match: Match, power: str) -> str:
         "",
         ("`board` → negotiate (`inbox`, `send`) → `submit` → `wait` → repeat"
          if match.full_press else "`board` → `submit` → `wait` → repeat"),
-        f"until `board` or `wait` says GAME OVER (the game ends after "
-        f"{cfg['max_year']} or when someone reaches 18 centres).",
+        f"until `board` or `wait` says GAME OVER.",
+        "",
+        "The game ends when someone reaches 18 centres and wins alone, or when every "
+        "surviving power votes for a draw in the same phase. A draw counts the same for "
+        "every survivor, and less the more of them share it. "
+        + (f"Otherwise it ends after {cfg['max_year']}." if cfg["max_year"] else
+           "There is no year limit."),
         "",
         f"`wait` also says you are done with the phase. It resolves once every "
         f"power is done, or after {_human(cfg['deadline_s'])}; anything not "
@@ -223,7 +233,7 @@ def cmd_wait(args) -> int:
         print(f"You have not submitted orders for {start} yet; the phase is waiting "
               "on you. Run `submit` first (with no orders, everything holds).")
         return 1
-    if not match.ended() and (warned := match.confirm(power, start)):
+    if not match.ended() and (warned := match.confirm(power, start, draw=args.draw)):
         # `submit` and `wait` are often run together, which would commit the
         # orders before their warnings were read. Stop here once.
         print(f"Not waiting yet: check your {start} orders first.")
@@ -234,7 +244,8 @@ def cmd_wait(args) -> int:
     while time.monotonic() < deadline:
         match.advance()
         if match.ended() or match.phase() != start:
-            print(f"{start} has resolved.\n")
+            if match.phase() != start:
+                print(f"{start} has resolved.\n")
             _show(match, power)
             match.seen(power, match.phase())
             return 0
@@ -283,7 +294,7 @@ def cmd_new(args) -> int:
                          carry_over=args.carry_over)
     briefs = write_briefs(match)
     print(f"Created match {args.name!r} ({'full press' if match.full_press else 'gunboat'},"
-          f" ends after {args.max_year}, phase limit {_human(args.deadline)}).")
+          f" {_until(args.max_year)}, phase limit {_human(args.deadline)}).")
     print(f"It lives in {match.path} (local only; any name works, nothing to copy).\n")
     print("Agents play it from these briefs, one each:")
     for f in briefs:
@@ -420,6 +431,9 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("orders", nargs="*", help='e.g. "A PAR - BUR" "F BRE H"')
     s = seat_cmd("wait", cmd_wait, "[player] block until the phase resolves")
     s.add_argument("--timeout", type=_duration, default="30m")
+    s.add_argument("--draw", action="store_true",
+                   help="also vote to end the game now as a draw; every surviving power "
+                        "must do so in the same phase")
     s.add_argument("--poll", type=float, default=2.0, help=argparse.SUPPRESS)
     s = seat_cmd("send", cmd_send, "[player] send a message (full press)")
     s.add_argument("--to", required=True, help="POWER[,POWER...] or ALL")
@@ -435,7 +449,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--press", choices=["none", "full"], default="none")
     s.add_argument("--map", choices=list(MAPS), default="standard",
                    help="standard_france_austria: France and Austria alone, every other centre empty")
-    s.add_argument("--max-year", type=int, default=1910)
+    s.add_argument("--max-year", type=int, default=1910,
+                   help="0 = no limit")
     s.add_argument("--deadline", type=_duration, default="30m",
                    help="per-phase time limit, e.g. 10m (0 = none)")
     s.add_argument("--carry-over", action="store_true",

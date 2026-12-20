@@ -51,7 +51,8 @@ on. A phase resolves as soon as every power is Ready (model seats are Ready
 once their orders are in; agent seats by running `wait`; humans with the Ready
 button), or when its deadline passes (`--deadline`, 30 minutes by default).
 Units without orders hold. The
-game ends at `--max-year` (1910 by default) or with an 18-centre win. Nothing
+game ends at `--max-year` (1910 by default) (0 for no limit), with an 18-centre win, or when
+every surviving power runs `wait --draw` in the same phase. Nothing
 needs a server, GitHub, keys or a paid API.
 
 ```bash
