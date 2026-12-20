@@ -121,6 +121,29 @@ def test_force_advance(match):
     assert match.advance(force=True)["phase"] == "S1901M"
 
 
+def test_every_survivor_must_vote_in_one_phase_for_a_draw(tmp_path):
+    m = Match.create("d", root=tmp_path, max_year=0)
+    game = m.load()
+    for p in m.powers[3:]:                       # three left
+        game.clear_units(p)
+        game.clear_centers(p)
+    m.save(game)
+    a, b, c = m.powers[:3]
+    for p in (a, b, c):
+        m.submit(p, [])
+    start = m.phase()
+    m.confirm(a, start, draw=True)
+    m.confirm(b, start, draw=True)
+    m.submit(b, [], warned=[])                   # new orders take the vote back
+    m.confirm(b, start)
+    m.confirm(c, start, draw=True)
+    assert m.phase() != start and not m.ended()  # resolved normally
+    for p in (a, b, c):
+        assert not m.ended()
+        m.confirm(p, m.phase(), draw=True)
+    assert m.ended() == f"draw between {a}, {b}, {c}"
+
+
 def test_year_cap_ends_the_game(tmp_path):
     m = Match.create("y", root=tmp_path, max_year=1901)
     while not m.ended():

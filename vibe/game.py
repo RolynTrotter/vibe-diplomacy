@@ -95,6 +95,64 @@ def legal_orders(game: Game, power: str) -> dict[str, list[str]]:
     return out
 
 
+def alone(game: Game, power: str) -> Game:
+    """The same phase with only `power`'s units on the board."""
+    solo = Game(map_name=game.map.name)
+    solo.set_current_phase(game.get_current_phase())
+    solo.clear_units()
+    solo.set_units(power, list(game.powers[power].units))
+    return solo
+
+
+def own_convoys(game: Game, power: str) -> set[str]:
+    """Every `VIA` move, of anyone's army, that `power`'s fleets can carry alone.
+
+    The engine lists a convoy through anyone's fleets, so ask it again with
+    only this power's fleets on the board: what is left needs nobody else.
+    """
+    solo = alone(game, power)
+    for p, pw in game.powers.items():
+        if p != power:
+            solo.set_units(p, [u for u in pw.units if u.startswith("A")])
+    return {o for opts in solo.get_all_possible_orders().values()
+            for o in opts if o.endswith(" VIA")}
+
+
+def cross_power_convoys(game: Game, orders: list[str]) -> set[str]:
+    """Those of `orders` that only work if an army is convoyed by a fleet that
+    isn't its own power's: such a move, or a support for one. Also a convoy
+    that the fleet's own power can't complete alone.
+
+    England's `F LON S A HOL - YOR` is one when the army is German and the only
+    fleet that could carry it is English. All are legal, and rarely wanted, so
+    lists of orders put them last. A support's target is named without its
+    coast, as the engine does.
+    """
+    if game.phase_type != "M":
+        return set()
+    owner = {u: p for p, pw in game.powers.items() for u in pw.units}
+    bare = lambda o: re.sub(r"/[A-Z]{2}\b", "", o)
+    own: dict[str, set[str]] = {}
+    walks = {bare(o) for opts in game.get_all_possible_orders().values() for o in opts
+             if o.split()[2:3] == ["-"] and not o.endswith(" VIA")}
+    out = set()
+    for order in orders:
+        move = re.split(" [SC] ", order, maxsplit=1)[-1]
+        if not move.startswith("A ") or " - " not in move:
+            continue
+        if not order.endswith(" VIA") and " C " not in order and bare(move) in walks:
+            continue
+        carrier = order if " C " in order else move
+        power = owner.get(" ".join(carrier.split()[:2]))
+        if not power:
+            continue
+        if power not in own:
+            own[power] = {bare(o) for o in own_convoys(game, power)}
+        if bare(move.removesuffix(" VIA")) + " VIA" not in own[power]:
+            out.add(order)
+    return out
+
+
 @dataclass
 class Checked:
     accepted: list[str] = field(default_factory=list)
@@ -132,7 +190,9 @@ def check_orders(game: Game, power: str, orders: list[str]) -> Checked:
         loc = (parts[1] if len(parts) > 1 and parts[0] in ("A", "F")
                else parts[0]).split("/")[0]
         if loc in legal:
-            shown = legal[loc] if len(legal[loc]) <= 25 else legal[loc][:25] + ["..."]
+            far = cross_power_convoys(game, legal[loc])
+            opts = sorted(legal[loc], key=lambda o: o in far)       # those last
+            shown = opts if len(opts) <= 25 else opts[:25] + ["..."]
             out.errors.append(f"{raw!r} is not legal. Legal orders for {loc}: "
                               + ", ".join(shown))
             why = "not a legal order"
@@ -330,7 +390,7 @@ class Match:
 
     def submit(self, power: str, orders: list[str], *, partial: bool = False,
                phase: str | None = None, refused: list[str] = (),
-               ready: bool = False) -> Checked:
+               ready: bool = False, warned: list[str] | None = None) -> Checked:
         """Check and store `power`'s orders, replacing any earlier set.
 
         Any error rejects the whole set unless `partial`, in which case the
@@ -347,7 +407,9 @@ class Match:
         though nothing had gone wrong.
 
         Submitting does not resolve the phase; being Ready does. `ready`
-        declares it in the same step, once the orders are stored.
+        declares it in the same step, once the orders are stored. `warned`
+        (even if empty) does the opposite: the seat is not Ready until it has
+        run `confirm` on these orders, which first gives it those warnings.
         """
         if self.ended():
             raise MatchError(f"the game is over ({self.ended()})")
@@ -359,6 +421,10 @@ class Match:
                                  f"these orders were not used")
             checked = check_orders(game, power, orders)
             if checked.ok or partial:
+                if warned is not None:
+                    (self.path / "ready" / power).unlink(missing_ok=True)
+                    (self.path / "draw" / power).unlink(missing_ok=True)
+                    self._set_warned(power, current, warned)
                 f = self._pending(power)
                 f.parent.mkdir(exist_ok=True)
                 _write(f, json.dumps({"phase": game.get_current_phase(),
@@ -372,6 +438,7 @@ class Match:
 
     def advance(self, *, force: bool = False) -> dict | None:
         """Resolve the phase if everyone is Ready, its deadline passed, or forced.
+        If every surviving power voted for a draw, end the game instead.
 
         Returns what resolved, or None if the phase is still open.
         """
@@ -380,6 +447,10 @@ class Match:
                 return None
             game = self.load()
             cfg = self.config
+            if agreed := self.draw_agreed(game):
+                self._set_config(ended=f"draw between {', '.join(agreed)}")
+                self.write_log()
+                return None
             owing = self.owing(game)
             done = set(self.readied(game))
             late = (cfg.get("deadline_s") and not self.runner_busy() and
@@ -438,7 +509,7 @@ class Match:
         if game.is_game_done:
             leader = max(self.powers, key=lambda p: len(game.powers[p].centers))
             ended = f"solo {leader}" if len(game.powers[leader].centers) >= 18 else "draw"
-        elif _year(game.get_current_phase()) > self.config.get("max_year", 9999):
+        elif _year(game.get_current_phase()) > (self.config.get("max_year") or 9999):
             ended = f"year cap {self.config['max_year']}"
         self._set_config(phase_started=time.time(), ended=ended)
         self.write_log()
@@ -456,6 +527,47 @@ class Match:
             _write(f, phase)
             return phase
         return f.read_text().strip() if f.exists() else None
+
+    def _set_warned(self, power: str, phase: str, warnings: list[str]) -> None:
+        """Keep the warnings about `power`'s orders for its next `confirm`.
+
+        The same warnings are kept once a phase, so a seat that repeats
+        `submit` and `wait` as one command isn't stopped for ever.
+        """
+        f = self.path / "warned" / f"{power}.json"
+        f.parent.mkdir(exist_ok=True)
+        now = {"phase": phase, "warnings": sorted(warnings)}
+        told = f.exists() and json.loads(f.read_text()) == {**now, "told": True}
+        _write(f, json.dumps({**now, "told": told}))
+
+    def confirm(self, power: str, phase: str, *, draw: bool = False) -> list[str]:
+        """Declare `power` Ready, unless it has warnings it has not been told
+        yet: then return those and leave it un-Ready. One step, so a `submit`
+        running at the same time falls wholly before or after it.
+
+        `draw` also votes to end the game now as a draw. The vote lasts until
+        the phase resolves or the seat submits again."""
+        f = self.path / "warned" / f"{power}.json"
+        with self._lock():
+            data = json.loads(f.read_text()) if f.exists() else {}
+            if data.get("phase") == phase and data["warnings"] and not data["told"]:
+                _write(f, json.dumps({**data, "told": True}))
+                return data["warnings"]
+            if not self.ended() and self.phase() == phase:
+                (self.path / "ready").mkdir(exist_ok=True)
+                _write(self.path / "ready" / power, phase)
+                if draw:
+                    (self.path / "draw").mkdir(exist_ok=True)
+                    _write(self.path / "draw" / power, phase)
+        self.advance()
+        return []
+
+    def draw_agreed(self, game: Game) -> list[str]:
+        """The surviving powers, if every one voted for a draw this phase."""
+        alive = [p for p in self.powers if game.powers[p].units or game.powers[p].centers]
+        votes = [f for p in alive if (f := self.path / "draw" / p).exists()
+                 and f.read_text().strip() == game.get_current_phase()]
+        return alive if len(votes) == len(alive) else []
 
     # -- press --------------------------------------------------------------- #
     def send(self, sender: str, to: list[str], body: str) -> list[str]:
@@ -556,8 +668,8 @@ class Match:
                      if l.strip()]
         players = cfg.get("players") or {}
         out = [f"# {cfg['name']}",
-               f"{'Full press' if self.full_press else 'Gunboat'}, ends after "
-               f"{cfg['max_year']}."]
+               f"{'Full press' if self.full_press else 'Gunboat'}, "
+               + (f"ends after {cfg['max_year']}." if cfg["max_year"] else "no year limit.")]
         if players:
             out += ["", "Seats: " + ", ".join(f"{p} {players[p]}" for p in self.powers
                                               if p in players)]

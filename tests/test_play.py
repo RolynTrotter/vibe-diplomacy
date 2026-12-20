@@ -1,5 +1,7 @@
 """What a seat sees and says: the brief, the board, the CLI, and model seats."""
 import json
+import re
+import threading
 import subprocess
 
 import pytest
@@ -529,3 +531,242 @@ def test_model_seats_are_told_how_many_opponents_there_are(games):
     assert "against six other players" in run.system_prompt(Match.create("s7"), "FRANCE")
     fa = Match.create("s2", map_name="standard_france_austria")
     assert "against one other player" in run.system_prompt(fa, "FRANCE")
+
+
+def test_winter_asks_for_builds_not_a_line_per_unit(games):
+    m = Match.create("wb")
+    m.submit("FRANCE", ["A MAR - SPA"]); m.advance(force=True)
+    m.submit("FRANCE", ["A SPA H"]); m.advance(force=True)
+    assert m.phase() == "W1901A"
+    fmt = run.orders_format(m, "FRANCE")
+    assert "up to 1 build(s)" in fmt and "one line per unit" not in fmt
+    assert "```" not in fmt and not parse_reply(fmt).orders
+
+
+# -- warnings and convoys ---------------------------------------------------- #
+def position(match, phase, units, centres=None):
+    """Put `match` at `phase` with these units (and centres) only."""
+    game = match.load()
+    game.set_current_phase(phase)
+    game.clear_units()
+    for power, us in units.items():
+        game.set_units(power, us)
+    for power, cs in (centres or {}).items():
+        game.set_centers(power, cs, reset=True)
+    match.save(game)
+    return game
+
+
+def test_warnings_name_orders_that_undo_each_other(games):
+    m = Match.create("w")
+    g = position(m, "S1904M", {"TURKEY": ["A BUL", "F GRE", "A SMY", "A CON"]})
+    warn = lambda *o: board.warnings(g, "TURKEY", list(o))
+    void = warn("A BUL S F GRE", "F GRE - ALB")          # vendors-1220, S1904M
+    assert len(void) == 1 and "support does nothing" in void[0]
+    assert "staying there" in warn("A SMY - CON")[0]
+    assert not warn("A BUL S F GRE", "F GRE H")
+    assert not warn("A SMY - CON", "A CON - ANK")
+    assert not warn("A SMY - ANK", "A CON - ANK")        # a self-bounce can be deliberate
+    assert not warn("A BUL S A RUM - SER")               # not our unit: can't know
+    assert "ordered the other way" in warn("A SMY - CON", "A CON - SMY")[0]
+    g = position(m, "S1904M", {"FRANCE": ["F MAO", "A GAS"]})
+    assert "does nothing" in board.warnings(                # wrong coast: void
+        g, "FRANCE", ["F MAO - SPA/SC", "A GAS S F MAO - SPA/NC"])[0]
+    g = position(m, "S1904M", {"TURKEY": ["F CON", "F GRE"]})           # but this one counts
+    assert not board.warnings(g, "TURKEY", ["F CON - BUL/SC", "F GRE S F CON - BUL/EC"])
+    g = position(m, "S1904M", {"FRANCE": ["F MAO", "A GAS"]})
+    assert "A GAS S F MAO - SPA/" not in board._orders_section(g, "FRANCE")
+
+
+def test_convoy_warnings(games):
+    g = position(Match.create("c"), "S1902M", {"ITALY": ["A TUN", "F ION"]})
+    assert "don't complete the convoy" in board.warnings(g, "ITALY", ["A TUN - GRE VIA"])[0]
+    assert not board.warnings(g, "ITALY", ["A TUN - GRE VIA", "F ION C A TUN - GRE"])
+    assert "convoy does nothing" in board.warnings(g, "ITALY", ["A TUN H", "F ION C A TUN - GRE"])[0]
+    g = position(Match.create("c2"), "S1902M", {"ENGLAND": ["A LON", "F ENG", "F MAO"]})
+    half = ["A LON - POR VIA", "F ENG C A LON - POR"]
+    assert "don't complete the convoy" in board.warnings(g, "ENGLAND", half)[0]
+    assert not board.warnings(g, "ENGLAND", [*half, "F MAO C A LON - POR"])
+    assert not board.warnings(g, "ENGLAND", ["A LON - WAL VIA"])              # it walks
+    g = position(Match.create("c3"), "S1902M", {"ENGLAND": ["A LON", "A WAL", "F ENG"]})
+    swap = ["A LON - WAL", "A WAL - LON"]                # carried, even without VIA
+    assert not board.warnings(g, "ENGLAND", [*swap, "F ENG C A LON - WAL"])
+    assert len(board.warnings(g, "ENGLAND", swap)) == 2
+
+
+def test_no_warning_contradicts_an_ally_who_carries_the_army(games):
+    """Full press: each of these succeeds if the ally convoys as agreed."""
+    g = position(Match.create("ally"), "F1902M",
+                 {"FRANCE": ["A BEL", "A HOL", "A BUR", "F ENG"], "ENGLAND": ["F NTH"]},
+                 {"FRANCE": ["PAR", "MAR", "BRE", "BEL", "HOL"]})
+    assert not board.warnings(g, "FRANCE", ["A BEL - YOR VIA", "F ENG - BEL", "A BUR S F ENG - BEL"])
+    assert not board.warnings(g, "FRANCE", ["A BEL - HOL VIA", "A HOL - BEL"])
+    assert "does nothing" in board.warnings(g, "FRANCE", ["A BEL H", "A BUR S A BEL - HOL"])[0]
+    g = position(Match.create("ally2"), "F1902M", {"ENGLAND": ["A LON", "F EDI", "F LVP", "F NTH"],
+                                                   "FRANCE": ["F ENG"]},
+                 {"ENGLAND": ["LON", "EDI", "LVP", "NWY", "DEN"]})
+    said = board.warnings(g, "ENGLAND", ["A LON - BEL VIA", "F NTH S A LON - BEL"])
+    assert len(said) == 1 and "unless another power's fleet does" in said[0]
+
+
+def test_fall_warning_when_no_home_centre_will_be_free_to_build(games):
+    m = Match.create("h")
+    units = {"GERMANY": ["A BER", "A KIE", "A MUN", "F DEN"]}
+    centres = {"GERMANY": ["BER", "KIE", "MUN", "DEN", "HOL"]}
+    g = position(m, "F1905M", units, centres)
+    said = board.warnings(g, "GERMANY", ["A BER H"])
+    assert len(said) == 1 and "plan to build in Winter?" in said[0]
+    assert not board.warnings(g, "GERMANY", ["A MUN - BUR"])                  # vacates one
+    assert board.warnings(g, "GERMANY", ["A BER - KIE", "A KIE - MUN", "A MUN - BER"])
+    g = position(m, "F1905M", units, {"GERMANY": ["BER", "KIE", "MUN", "DEN"]})
+    assert not board.warnings(g, "GERMANY", [])                               # no build coming
+    g = position(m, "S1905M", units, centres)
+    assert not board.warnings(g, "GERMANY", [])                               # time yet
+
+
+def test_winter_says_when_builds_are_lost(games):
+    m = Match.create("l")
+    g = position(m, "W1905A", {"GERMANY": ["A BER", "A KIE", "A MUN"]},
+                 {"GERMANY": ["BER", "KIE", "MUN", "DEN", "HOL"]})
+    assert "2 more centres than units, but cannot build" in board._orders_section(g, "GERMANY")
+
+
+def test_convoys_by_other_powers_fleets_take_one_line(games):
+    m = Match.create("v")
+    g = position(m, "F1902M", {"AUSTRIA": ["A GRE"], "ITALY": ["F ION"], "TURKEY": ["F AEG"]},
+                 {"AUSTRIA": ["GRE"], "ITALY": ["TUN", "NAP"], "TURKEY": ["SMY"]})
+    text = board._orders_section(g, "AUSTRIA")
+    line = [l for l in text.splitlines() if "VIA" in l]
+    assert len(line) == 1 and line[0].startswith("# A GRE - <to> VIA") and "TUN" in line[0]
+    reach = board._reach(g, "AUSTRIA")
+    assert "- TUN" not in reach and "Only by a convoy" in reach and "TUN" in reach
+    assert m.submit("AUSTRIA", ["A GRE - TUN VIA"]).ok                        # still legal
+    # With your own fleet it is an ordinary option, listed in full.
+    g = position(m, "F1902M", {"ITALY": ["A GRE", "F ION"]}, {"ITALY": ["NAP"]})
+    assert "\nA GRE - TUN VIA   #" in board._orders_section(g, "ITALY")
+    assert "A GRE (convoy)" in board._reach(g, "ITALY")
+
+
+def test_board_names_dislodged_units(games):
+    m = Match.create("d")
+    position(m, "S1905M", {"RUSSIA": ["A SER"], "TURKEY": ["A BUL", "A GRE"]})
+    m.submit("TURKEY", ["A BUL - SER", "A GRE S A BUL - SER"])
+    m.advance(force=True)
+    assert "- Dislodged, to retreat or disband: A SER" in board.render(m, "RUSSIA")
+
+
+def test_wait_stops_once_for_warnings(games, capsys):
+    m = Match.create("s", deadline_s=0)
+    position(m, "S1904M", {"TURKEY": ["A BUL", "F GRE"], "ITALY": ["F NAP"]})
+    seat = ["--seat", token(m, "TURKEY")]
+    cli.main(["board", *seat])
+    assert cli.main(["submit", *seat, "A BUL S F GRE", "F GRE - ALB"]) == 0
+    assert "support does nothing" in capsys.readouterr().out
+    wait = lambda: (cli.main(["wait", *seat, "--timeout", "0s"]), capsys.readouterr().out)[1]
+    assert "support does nothing" in wait() and "TURKEY" not in m.readied()
+    # The same orders again, as a chained `submit; wait` would: no second stop.
+    cli.main(["submit", *seat, "A BUL S F GRE", "F GRE - ALB"])
+    capsys.readouterr()
+    assert "support does nothing" not in wait() and "TURKEY" in m.readied()
+    # New orders are not Ready until `wait`, and a new warning stops again.
+    cli.main(["submit", *seat, "A BUL S F GRE", "F GRE - ION"])
+    capsys.readouterr()
+    assert "TURKEY" not in m.readied()
+    assert "support does nothing" in wait() and "TURKEY" not in m.readied()
+
+
+def test_a_wait_during_a_submit_never_readies_the_new_orders(games, monkeypatch):
+    m = Match.create("race", deadline_s=0)
+    seat = ["--seat", token(m, "FRANCE")]
+    cli.main(["submit", *seat, "A PAR H"])
+    waits, write = [], gamemod._write
+
+    def interrupted(path, text):        # `wait` starts halfway through `submit`
+        if not waits and path.parent.name == "warned":
+            waits.append(threading.Thread(
+                target=cli.main, args=(["wait", *seat, "--timeout", "0s"],)))
+            waits[0].start()
+            waits[0].join(1)            # it can't finish: `submit` has the lock
+        write(path, text)
+
+    monkeypatch.setattr(gamemod, "_write", interrupted)
+    cli.main(["submit", *seat, "A PAR - BRE"])              # into our own fleet: warned
+    waits[0].join()
+    assert "FRANCE" not in m.readied()                      # told, not yet confirmed
+    cli.main(["wait", *seat, "--timeout", "0s"])
+    assert "FRANCE" in m.readied()
+
+
+def test_supports_for_cross_power_convoys_are_told_apart(games):
+    m = Match.create("x")
+    units = {"ENGLAND": ["F LON", "F NTH"], "GERMANY": ["A HOL", "A KIE"]}
+    g = position(m, "S1902M", units)
+    cross = lambda g, p, loc: gamemod.cross_power_convoys(g, gamemod.legal_orders(g, p)[loc])
+    assert cross(g, "ENGLAND", "LON") == {"F LON S A HOL - YOR"}        # only England could carry it
+    assert "A HOL - YOR VIA" in cross(g, "GERMANY", "HOL")
+    assert "A KIE S A HOL - BEL" not in cross(g, "GERMANY", "KIE")      # it can walk
+    g = position(m, "S1902M", {"ENGLAND": ["F LON"], "GERMANY": ["A HOL", "F NTH"]})
+    assert not cross(g, "ENGLAND", "LON")                               # Germany carries its own
+    g = position(m, "S1902M", units)
+    assert m.submit("ENGLAND", ["F LON S A HOL - YOR"]).ok              # still legal
+    listed = gamemod.check_orders(g, "ENGLAND", ["F LON - PAR"]).errors[0]
+    assert listed.endswith("F LON S A HOL - YOR")                       # and listed last
+
+
+def test_board_lists_supports_for_other_powers_and_for_holds(games):
+    g = position(Match.create("f"), "S1902M",
+                 {"ENGLAND": ["F LON", "F NTH"], "GERMANY": ["A HOL"]})
+    text = board._orders_section(g, "ENGLAND")
+    assert "# F LON S: if convoyed by a fleet not its own, GERMANY A HOL - YOR" in text
+    assert "# F NTH S: GERMANY A HOL, A HOL - BEL" in text
+    assert "# F NTH C: GERMANY A HOL - BEL|DEN" in text
+    assert "\nF LON H\n    F NTH S F LON\n" in text
+    # Everything named that way is accepted in the form the board gives.
+    for o in ("F NTH S A HOL", "F NTH S A HOL - BEL", "F LON S A HOL - YOR"):
+        assert not gamemod.check_orders(g, "ENGLAND", [o]).errors, o
+
+
+def test_board_shows_every_legal_order(games):
+    """In full or in short, whoever's unit or fleet it involves."""
+    g = position(Match.create("e"), "F1902M",
+                 {"ENGLAND": ["F ENG", "A LON", "F NTH", "F NWY"], "FRANCE": ["A BEL", "A PIC", "F MAO"],
+                  "GERMANY": ["A HOL", "F DEN"], "RUSSIA": ["A MOS", "F BOT"],
+                  "ITALY": ["F SPA/SC", "A MAR"]})
+    for power in ("ENGLAND", "FRANCE", "GERMANY", "ITALY", "RUSSIA"):
+        shown = set()
+        for line in board._orders_section(g, power).splitlines()[1:]:
+            line = line.strip()
+            if "VIA is also legal" in line:
+                start, dests = line[2:].split(" - ")[0], line.split("to: ")[1]
+                shown |= {f"{start} - {d} VIA" for d in dests.split(", ")}
+            elif line.startswith("# "):
+                start, rest = line[2:].split(": ", 1)
+                for part in re.sub("if convoyed by a fleet not its own, |with another power's fleet too, ",
+                                   "", rest).split("; "):
+                    for form in part.split(" ", 1)[1].split(", "):
+                        unit, _, dests = form.partition(" - ")
+                        shown |= ({f"{start} {unit} - {d}" for d in dests.split("|")} if dests
+                                  else {f"{start} {unit}"})
+            elif line:
+                shown.add(line.split("   #")[0])
+        legal = {o for os in gamemod.legal_orders(g, power).values() for o in os}
+        # A support may name a coast, but the form without it always counts.
+        legal = {o[:-3] if " S " in o and " - " in o and o[-3] == "/" else o for o in legal}
+        assert shown == legal, power
+
+
+def test_agents_get_the_rules_once_in_the_brief(games, capsys):
+    m = Match.create("t")
+    seat = ["--seat", token(m, "FRANCE")]
+    fixed = (board.SYNTAX, board.RULES, board.READING.strip())
+    assert all(t in cli.brief(m, "FRANCE") for t in fixed)
+    cli.main(["board", *seat])
+    first = capsys.readouterr().out
+    cli.main(["submit", *seat, "A PAR - BUR"])
+    m.advance(force=True)
+    capsys.readouterr()
+    cli.main(["wait", *seat])
+    later = capsys.readouterr().out
+    assert not any(t in first + later for t in fixed)
+    assert "\nA PAR - BUR   #" in first and "\nA BUR - MUN   #" in later    # the orders stay
+    assert all(t in board.render(m, "FRANCE") for t in fixed)            # model seats

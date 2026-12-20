@@ -51,7 +51,8 @@ on. A phase resolves as soon as every power is Ready (model seats are Ready
 once their orders are in; agent seats by running `wait`; humans with the Ready
 button), or when its deadline passes (`--deadline`, 30 minutes by default).
 Units without orders hold. The
-game ends at `--max-year` (1910 by default) or with an 18-centre win. Nothing
+game ends at `--max-year` (1910 by default) (0 for no limit), with an 18-centre win, or when
+every surviving power runs `wait --draw` in the same phase. Nothing
 needs a server, GitHub, keys or a paid API.
 
 ```bash
@@ -81,7 +82,8 @@ was wrong and asks only for the orders. If that fails too, its units hold. If a 
 returns only reasoning, the reasoning is parsed. In full press, each movement
 phase has `--rounds` rounds of talk (2 by default) before orders.
 
-Seat specs: `<model>` (at `--base-url`), `openai:<model>@<url>`,
+Seat specs: `<model>` (at `--base-url`), `openai:<model>@<url>`, `local:<model>`
+(a model on the host's own local server; see `vibe/relay.py`),
 `claude:<model>` (the `claude` CLI with no tools), `agent` (played from
 outside), `fake` (random legal orders). `--concurrency` caps simultaneous
 calls per endpoint. `--images` attaches the board picture for vision models.

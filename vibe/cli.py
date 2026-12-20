@@ -13,7 +13,7 @@ import time
 
 from vibe import board as boardmod
 from vibe import mapviz
-from vibe.game import MAPS, POWERS, ROOT, LateOrders, Match, MatchError
+from vibe.game import MAPS, POWERS, ROOT, LateOrders, Match, MatchError, check_orders
 
 DIP = ROOT / "dip"
 
@@ -46,14 +46,18 @@ def _human(seconds: int) -> str:
     return f"{seconds // 60} minutes" if seconds % 60 == 0 else f"{seconds} seconds"
 
 
+def _until(max_year: int) -> str:
+    return f"ends after {max_year}" if max_year else "no year limit"
+
+
 def settings_line(match: Match) -> str:
     """Everything the match was created with, on one line."""
     cfg = match.config
     run = cfg.get("run") or {}
     seats = (f"seats {run['model']}" + (f" @ {run['base_url']}" if run.get("base_url") else "")
              if run.get("model") else "seats: none set (pass --model to `run`)")
-    return (f"{cfg['name']}: press {cfg.get('press', 'none')} · ends after "
-            f"{cfg['max_year']} · phase deadline {_human(cfg['deadline_s'])} · {seats}")
+    return (f"{cfg['name']}: press {cfg.get('press', 'none')} · "
+            f"{_until(cfg['max_year'])} · phase deadline {_human(cfg['deadline_s'])} · {seats}")
 
 
 def _count(n: int) -> str:
@@ -70,7 +74,8 @@ def brief(match: Match, power: str) -> str:
          "your orders for this phase; checked, with errors explained. "
          "Submitting again replaces them. No orders = everything holds."),
         (seat.format("wait"), "after submitting: blocks until the phase "
-                              "resolves, then shows the new board"),
+                              "resolves, then shows the new board. `wait --draw` also "
+                              "votes to end the game now as a draw"),
     ]
     if match.full_press:
         cmds += [
@@ -99,13 +104,26 @@ def brief(match: Match, power: str) -> str:
         "",
         ("`board` → negotiate (`inbox`, `send`) → `submit` → `wait` → repeat"
          if match.full_press else "`board` → `submit` → `wait` → repeat"),
-        f"until `board` or `wait` says GAME OVER (the game ends after "
-        f"{cfg['max_year']} or when someone reaches 18 centres).",
+        f"until `board` or `wait` says GAME OVER.",
+        "",
+        "The game ends when someone reaches 18 centres and wins alone, or when every "
+        "surviving power votes for a draw in the same phase. A draw counts the same for "
+        "every survivor, and less the more of them share it. "
+        + (f"Otherwise it ends after {cfg['max_year']}." if cfg["max_year"] else
+           "There is no year limit."),
         "",
         f"`wait` also says you are done with the phase. It resolves once every "
         f"power is done, or after {_human(cfg['deadline_s'])}; anything not "
         f"submitted holds. Retreat "
         "and winter-build phases work the same way — `board` shows your options.",
+        "",
+        "## Orders and rules",
+        "",
+        boardmod.READING.strip(),
+        "",
+        boardmod.SYNTAX,
+        "",
+        boardmod.RULES,
         "",
         "These commands are all you need. Nothing else on this computer is part "
         "of the game; there is no need to read any files or source code.",
@@ -140,7 +158,7 @@ def _picture(match: Match) -> str | None:
 
 def _show(match: Match, power: str) -> None:
     """The board, and once the game is over, how to leave notes for the next player."""
-    print(boardmod.render(match, power, picture=_picture(match)))
+    print(boardmod.render(match, power, picture=_picture(match), teach=False))
     if (match.carry_over and match.ended()
             and power not in match.config.get("carried_from", [])):
         token = match.config["seats"][power]
@@ -178,8 +196,10 @@ def cmd_submit(args) -> int:
     # resolved, they were written against a board that no longer exists.
     written_for = match.seen(power) or phase
     match.seen(power, phase)
+    checked = check_orders(game, power, orders)
+    warned = boardmod.warnings(game, power, checked.accepted) if checked.ok else []
     try:
-        checked = match.submit(power, orders, phase=written_for)
+        checked = match.submit(power, orders, phase=written_for, warned=warned)
     except LateOrders as exc:
         print(f"Not submitted: {exc}. Run `board` to see {phase}, then submit again.")
         return 1
@@ -190,6 +210,9 @@ def cmd_submit(args) -> int:
         return 1
     shown = "\n".join(f"  {o}" for o in checked.accepted) or "  (none — everything holds)"
     print(f"Submitted for {phase}:\n{shown}")
+    if warned:
+        print("\nThese are legal and will be played as written, but check them:")
+        print("\n".join(f"  - {w}" for w in warned))
     print("\nYou can submit again to replace these until the phase resolves. "
           "When you are done, run `wait`.")
     return 0
@@ -210,13 +233,19 @@ def cmd_wait(args) -> int:
         print(f"You have not submitted orders for {start} yet; the phase is waiting "
               "on you. Run `submit` first (with no orders, everything holds).")
         return 1
-    if not match.ended():
-        match.set_ready(power, phase=start)
+    if not match.ended() and (warned := match.confirm(power, start, draw=args.draw)):
+        # `submit` and `wait` are often run together, which would commit the
+        # orders before their warnings were read. Stop here once.
+        print(f"Not waiting yet: check your {start} orders first.")
+        print("\n".join(f"  - {w}" for w in warned))
+        print("Submit again to change them, or run `wait` again to play them as they are.")
+        return 0
     deadline = time.monotonic() + args.timeout
     while time.monotonic() < deadline:
         match.advance()
         if match.ended() or match.phase() != start:
-            print(f"{start} has resolved.\n")
+            if match.phase() != start:
+                print(f"{start} has resolved.\n")
             _show(match, power)
             match.seen(power, match.phase())
             return 0
@@ -265,7 +294,7 @@ def cmd_new(args) -> int:
                          carry_over=args.carry_over)
     briefs = write_briefs(match)
     print(f"Created match {args.name!r} ({'full press' if match.full_press else 'gunboat'},"
-          f" ends after {args.max_year}, phase limit {_human(args.deadline)}).")
+          f" {_until(args.max_year)}, phase limit {_human(args.deadline)}).")
     print(f"It lives in {match.path} (local only; any name works, nothing to copy).\n")
     print("Agents play it from these briefs, one each:")
     for f in briefs:
@@ -402,6 +431,9 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("orders", nargs="*", help='e.g. "A PAR - BUR" "F BRE H"')
     s = seat_cmd("wait", cmd_wait, "[player] block until the phase resolves")
     s.add_argument("--timeout", type=_duration, default="30m")
+    s.add_argument("--draw", action="store_true",
+                   help="also vote to end the game now as a draw; every surviving power "
+                        "must do so in the same phase")
     s.add_argument("--poll", type=float, default=2.0, help=argparse.SUPPRESS)
     s = seat_cmd("send", cmd_send, "[player] send a message (full press)")
     s.add_argument("--to", required=True, help="POWER[,POWER...] or ALL")
@@ -417,7 +449,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--press", choices=["none", "full"], default="none")
     s.add_argument("--map", choices=list(MAPS), default="standard",
                    help="standard_france_austria: France and Austria alone, every other centre empty")
-    s.add_argument("--max-year", type=int, default=1910)
+    s.add_argument("--max-year", type=int, default=1910,
+                   help="0 = no limit")
     s.add_argument("--deadline", type=_duration, default="30m",
                    help="per-phase time limit, e.g. 10m (0 = none)")
     s.add_argument("--carry-over", action="store_true",
