@@ -345,7 +345,7 @@ def cmd_new(args) -> int:
     print("Agents play it from these briefs, one each:")
     for f in briefs:
         print(f"  {f}")
-    if args.model and (args.base_url or args.model in ("fake", "agent")
+    if args.model and (args.base_url or args.model in ("fake", "smart", "agent")
                        or args.model.startswith("claude:")):
         from vibe import run
         url = (args.base_url or "").rstrip("/")

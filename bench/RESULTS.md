@@ -160,3 +160,21 @@ flint's orders are always legal (it copies from the lists) but half its phases i
 |---|---|---|---|---|---|---|---|---|---|
 | fake | 3 | 0.00 | 0.00 | 0.00 | 2.44 | 0.25 | 1.64 | 0.00 | +2.00 |
 | haiku | 3 | 0.00 | 0.00 | 0.00 | 0.28 | 0.00 | 0.00 | 0.00 | +13.33 |
+
+## smart-85 — 2026-12-22, smart, 7 games to 1904
+
+| seats | n | finishing/phase | refused/phase | held/phase | missed/fall | selfbounce/phase | void/phase | unbuilt/winter | gain |
+|---|---|---|---|---|---|---|---|---|---|
+| fake | 21 | 0.00 | 0.00 | 0.00 | 0.39 | 0.17 | 1.39 | 0.00 | -0.19 |
+| hold | 21 | 0.00 | 0.00 | 1.00 | 0.42 | 0.00 | 0.00 | 1.00 | -0.14 |
+| smart | 7 | 0.00 | 0.00 | 0.00 | 0.00 | 0.00 | 0.00 | 0.00 | +7.86 |
+
+One Smart seat rotated through every power against three Random and three
+Hold seats. Smart led outright at the 1904 cap in all seven games, finishing
+with 9, 7, 13, 13, 11, 12 and 12 centres in alphabetical power order.
+These are centre leads, not 18-centre solos. A second run with
+`PYTHONHASHSEED=107` reproduced every power’s orders across all 87 phases.
+
+```sh
+.venv/bin/python -m bench.gunboat --model smart --models 1 --games 7 --max-year 1904 --seed 85 --label smart-85
+```

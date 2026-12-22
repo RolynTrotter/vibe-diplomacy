@@ -233,12 +233,13 @@ def test_each_power_gets_its_own_player(api, monkeypatch):
     from vibe import relay
     monkeypatch.setattr(relay, "config", lambda: {"name": "Cutie"})
     monkeypatch.setattr(relay, "models", lambda **k: ["flint"])
-    seats = {"AUSTRIA": "fake", "ENGLAND": "fake", "FRANCE": "human", "GERMANY": "fake",
+    seats = {"AUSTRIA": "fake", "ENGLAND": "smart", "FRANCE": "human", "GERMANY": "fake",
              "ITALY": "local:flint", "RUSSIA": "fake", "TURKEY": "fake"}
     code, m = api("/api/new", {"seats": seats, "name": "pp"})
     assert code == 200 and m["seats"]["FRANCE"]["open"]
     assert m["seats"]["ITALY"]["player"] == "Cutie: flint"
     assert m["seats"]["AUSTRIA"]["player"] == "Random"
+    assert m["seats"]["ENGLAND"]["player"] == "Smart"
     tok = api("/api/claim", {"match": "pp", "power": "FRANCE"})[1]["token"]
     assert api("/api/seat", None, tok)[1]["power"] == "FRANCE"
 

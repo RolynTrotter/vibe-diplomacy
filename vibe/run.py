@@ -12,6 +12,7 @@ Seat specs (`--seat FRANCE=<spec>`, or `--model` for every unassigned seat):
     claude:<model>            the `claude` CLI, no tools (uses your login)
     local:<model>             a model on the host's local server (see vibe/relay.py)
     agent                     played from outside by an agent or a human
+    smart                     seeded gunboat heuristic
     fake                      random legal orders (smoke tests)
     hold                      no orders: every unit holds (a baseline)
 """
@@ -35,6 +36,7 @@ from dataclasses import dataclass, field
 
 from vibe import board as boardmod
 from vibe import mapviz
+from vibe.smart import smart_orders
 from vibe.game import ALL, POWERS, ROOT, Checked, LateOrders, Match, check_orders, normalize
 
 FINAL_ROUND_NOTE = "Orders are due now."
@@ -91,7 +93,7 @@ class ServerError(RuntimeError):
 
 @dataclass
 class Seat:
-    kind: str                       # openai | claude | agent | fake | hold
+    kind: str                       # openai | claude | agent | fake | smart | hold
     model: str = ""
     base_url: str = ""
     api_key: str = ""
@@ -108,7 +110,7 @@ class Seat:
 
 def parse_seat(spec: str, base_url: str, api_key: str) -> Seat:
     spec = spec.strip()
-    if spec in ("agent", "fake", "hold"):
+    if spec in ("agent", "fake", "smart", "hold"):
         return Seat(spec)
     if spec.startswith("claude:"):
         return Seat("claude", spec.split(":", 1)[1])
@@ -297,6 +299,7 @@ def fake_reply(match: Match, power: str, rng: random.Random) -> str:
         n = len(game.powers[power].centers) - len(game.powers[power].units)
         opts = [o for loc in locs for o in possible.get(loc) or []
                 if (o.endswith(" B") if n > 0 else o.endswith(" D"))]
+        opts.sort()
         rng.shuffle(opts)
         used = set()
         for o in opts:
@@ -305,7 +308,7 @@ def fake_reply(match: Match, power: str, rng: random.Random) -> str:
                 orders.append(o)
                 used.add(loc)
     else:
-        orders = [rng.choice(sorted(possible[loc])) for loc in locs if possible.get(loc)]
+        orders = [rng.choice(sorted(possible[loc])) for loc in sorted(locs) if possible.get(loc)]
     return "```\n" + "\n".join(orders) + "\n```"
 
 
@@ -472,7 +475,8 @@ class Runner:
         self.rounds, self.images = rounds, images
         self.max_tokens, self.timeout, self.call_limit = max_tokens, timeout, call_limit
         self.log = log
-        self.rng = random.Random(seed)
+        # Seat threads must never race for draws from a shared generator.
+        self.rng = {p: random.Random(None if seed is None else f"{seed}:{p}") for p in seats}
         self._gates: dict[str, threading.Semaphore] = {}
         self._gate_lock = threading.Lock()
         self.concurrency = concurrency
@@ -493,7 +497,10 @@ class Runner:
         seat = self.seats[power]
         max_tokens = max_tokens or self.max_tokens
         if seat.kind == "fake":
-            return Answer.of(fake_reply(self.match, power, self.rng))
+            return Answer.of(fake_reply(self.match, power, self.rng[power]))
+        if seat.kind == "smart":
+            orders = smart_orders(self.match.load(), power, self.rng[power])
+            return Answer.of("```\n" + "\n".join(orders) + "\n```", tokens=0)
         if seat.kind == "hold":
             return Answer.of("")
         system = system_prompt(self.match, power)
@@ -555,6 +562,8 @@ class Runner:
         return sent
 
     def talk(self, power: str, phase: str, round_no: int) -> None:
+        if self.seats[power].kind == "smart":
+            return
         if self.seats[power].local:
             from vibe import relay
             if relay.models(fresh=20) is None:
@@ -785,7 +794,7 @@ def add_arguments(p) -> None:
                    help="environment variable holding the API key, if any")
     p.add_argument("--seat", action="append", default=[], metavar="POWER=SPEC",
                    help="per-seat spec: <model>, openai:<model>@<url>, claude:<model>, "
-                        "agent, fake, hold")
+                        "agent, fake, smart, hold")
     p.add_argument("--agents", default="", help="POWER,POWER played from outside")
     p.add_argument("--rounds", type=int, default=2,
                    help="negotiation rounds per movement phase (full press)")

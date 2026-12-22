@@ -85,7 +85,13 @@ phase has `--rounds` rounds of talk (2 by default) before orders.
 Seat specs: `<model>` (at `--base-url`), `openai:<model>@<url>`, `local:<model>`
 (a model on the host's own local server; see `vibe/relay.py`),
 `claude:<model>` (the `claude` CLI with no tools), `agent` (played from
-outside), `fake` (random legal orders). `--concurrency` caps simultaneous
+outside), `fake` (Random), `hold` (Hold), or `smart` (Smart). Smart plays
+without a model or press. It takes exposed centres, supports attacks and
+guards threatened centres. It skips convoy planning. To replay a game of
+these built-in bots from the start, give the same seats and `--seed` to
+`./dip run` on a fresh match with the same settings.
+
+`--concurrency` caps simultaneous
 calls per endpoint. `--images` attaches the board picture for vision models.
 Replies are streamed. A call fails only after `--timeout` seconds (180 by
 default) with no tokens at all, or after `--call-limit` (an hour), so a slow
@@ -114,7 +120,7 @@ vibe/
   game.py       a match on disk: seats, orders, adjudication, mail
   board.py      the board as one power sees it (legal moves, outcomes, nearby centres)
   cli.py        ./dip: player commands and host commands, plus the seat brief
-  run.py        model seats: OpenAI-compatible / claude CLI / fake, in parallel
+  run.py        model seats: OpenAI-compatible / claude CLI / built-in bots, in parallel
   mapviz.py     labelled board picture
   site.py       static replay viewer (+ static/)
 tests/

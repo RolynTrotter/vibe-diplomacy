@@ -57,7 +57,7 @@ def set_origins(port: int, extra: list[str] | None = None) -> set[str]:
     return ORIGINS
 
 
-BASIC = {"fake": "Random", "hold": "Hold"}
+BASIC = {"fake": "Random", "smart": "Smart", "hold": "Hold"}
 CLAUDE = {"claude:haiku": "Haiku", "claude:sonnet": "Sonnet"}
 
 
@@ -195,7 +195,7 @@ def create(body: dict) -> Match:
 
     `seats` gives each power its player: human (an open seat that anyone
     claims from the lobby), fake
-    (Random), hold, claude:haiku, claude:sonnet or local:<model>. The older
+    (Random), smart, hold, claude:haiku, claude:sonnet or local:<model>. The older
     form, `humans` plus one `model` for the rest, still works.
     """
     deadline = int(body.get("deadline") or DEADLINES[0])
