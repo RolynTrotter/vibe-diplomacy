@@ -25,14 +25,40 @@ build() {
   touch "$venv/.ready"
 }
 
-if [ ! -f "$venv/.ready" ] || [ "$here/requirements.txt" -nt "$venv/.ready" ]; then
+patch_engine() {
+  # T-0125: diplomacy 1.1.2 already computes the VIA offset when matching
+  # support. Use it for the defender lookup too. Replace the venv file
+  # atomically so a hard-linked package cache is never modified.
+  "$venv/bin/python" -I - <<'PYTHON'
+from pathlib import Path
+import sysconfig
+
+game = Path(sysconfig.get_path("purelib")) / "diplomacy/engine/game.py"
+source = game.read_text(encoding="utf-8")
+old = "other = self._unit_owner(self._occupant(coord[-1], any_coast=1))"
+new = old.replace("[-1]", "[-1 - offset]")
+if source.count(new) == 1 and old not in source:
+    raise SystemExit(0)
+if source.count(old) != 1:
+    raise SystemExit("setup: recheck the convoy support patch against the pinned engine")
+patched = game.with_suffix(".patched")
+patched.write_text(source.replace(old, new), encoding="utf-8")
+patched.replace(game)
+PYTHON
+  touch "$venv/.ready-convoy-v1"
+}
+
+if [ ! -f "$venv/.ready-convoy-v1" ] || [ "$here/requirements.txt" -nt "$venv/.ready-convoy-v1" ]; then
   # One builder at a time; anyone else waits for it to finish.
   lock="$here/.setup.lock"
   until mkdir "$lock" 2>/dev/null; do sleep 1; done
   trap 'rmdir "$lock"' EXIT
-  if [ ! -f "$venv/.ready" ] || [ "$here/requirements.txt" -nt "$venv/.ready" ]; then
-    echo "setup: building the environment (first run only)..." >&2
-    build
+  if [ ! -f "$venv/.ready-convoy-v1" ] || [ "$here/requirements.txt" -nt "$venv/.ready-convoy-v1" ]; then
+    if [ ! -f "$venv/.ready" ] || [ "$here/requirements.txt" -nt "$venv/.ready" ]; then
+      echo "setup: building the environment (first run only)..." >&2
+      build
+    fi
+    patch_engine
     echo "setup: ready." >&2
   fi
 fi
