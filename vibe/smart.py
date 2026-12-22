@@ -65,7 +65,7 @@ def smart_orders(game, power, rng):
             for move in chosen.values():
                 words = move.split()
                 if words[2] == "-" and words[3][:3] in targets:
-                    support = f"{order[:5]} S {move}"
+                    support = f"{' '.join(order.split()[:2])} S {move}"
                     if support in legal[loc]:
                         order = support
                         dest = loc

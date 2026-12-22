@@ -36,3 +36,16 @@ def test_seed_replays_mixed_seats_through_winter(tmp_path):
                 for path in (match.path / "history").glob("*.json")}
 
     assert season("first") == season("repeat")
+
+
+def test_fleet_support_preserves_coast():
+    game = Game()
+    game.clear_units()
+    game.set_units("FRANCE", ["F SPA/SC", "A GAS"])
+    game.set_units("ITALY", ["A MAR"])
+    game.clear_centers()
+    game.set_centers("FRANCE", ["POR", "PAR", "BRE"])
+    game.set_centers("ITALY", ["MAR"])
+    orders = smart_orders(game, "FRANCE", Random(0))
+    assert "F SPA/SC S A GAS - MAR" in orders
+    assert check_orders(game, "FRANCE", orders).ok
